@@ -115,7 +115,10 @@ def load_model(snp_data_loc, directory_loc):
     filepath = os.path.join(directory_loc, filename)
     if os.path.exists(filepath):
         print('Loading saved model: ', filepath)
-        return tf.keras.models.load_model(filepath, custom_objects={"VAE": VAE, "vae_loss": vae_loss})
+        # Reconstruction and weight extraction do not need training loss/optimizer state.
+        return tf.keras.models.load_model(
+            filepath, custom_objects={"VAE": VAE, "vae_loss": vae_loss}, compile=False
+        )
     else:
         print('Model not found: ', filepath)
         print('Now training...')
@@ -152,11 +155,13 @@ def objective(params):
 try:
     best_model = load_model(snp_data_loc, directory)
 except Exception as e:
-    print(f"Error loading model: {e}")
-    best_model = None
+    raise RuntimeError(
+        "Existing VAE checkpoint could not be loaded; refusing to retrain or overwrite it. "
+        "Check the checkpoint and Keras/custom-model compatibility."
+    ) from e
 
 
-if not best_model:
+if best_model is None:
     space = {
         'num_hidden_layers_encoder': hp.choice('num_hidden_layers_encoder', range(1, 17)),
         'num_hidden_layers_decoder': hp.choice('num_hidden_layers_decoder', range(1, 17)),
