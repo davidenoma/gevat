@@ -37,4 +37,4 @@ model_outputs/*
 output_weights/hopt/*
 model/*
 test_geno/*.log
-
+outputs/*
