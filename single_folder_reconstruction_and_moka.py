@@ -1,3 +1,10 @@
+"""Run GEVAT from one cohort directory or reuse weights with MOKA.
+
+The isolated CLI path resolves an existing trio and runs a separate MOKA
+workflow per weight source. The original folder path stages preprocessing
+and may regenerate files. See docs/association_testing.md for commands.
+"""
+
 import os
 import subprocess
 import shutil
@@ -6,6 +13,10 @@ import traceback
 import argparse
 import urllib.request
 import zipfile
+import tempfile
+from pathlib import Path
+
+from utils import association
 
 # Define constants and paths
 PYTHON_PATH = "python"  # Update to the full path if needed
@@ -18,8 +29,19 @@ BAS_PIPELINE_PATH = os.path.expanduser("~/moka")  # Pre-cloned path of moka_pipe
 
 
 def run_command(command, cwd=None):
-    """
-    Run a shell command.
+    """Run one foreground pipeline process.
+
+    Parameters
+    ----------
+    command : list of str
+        Executable and arguments without shell expansion.
+    cwd : str, optional
+        Working directory for the child.
+
+    Returns
+    -------
+    None
+        Nonzero exits raise subprocess.CalledProcessError.
     """
     try:
         print(f"Running command: {' '.join(command)}")
@@ -28,11 +50,26 @@ def run_command(command, cwd=None):
         print(f"Command failed: {' '.join(command)}")
         raise e
 
-def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_reconstruction=False):
+def process_folder(folder, is_binary=True, is_spectral_decorrelated=True,
+                   do_reconstruction=False, extract_only=False):
+    """Run the existing single-folder reconstruction and weight workflow.
+
+    Parameters
+    ----------
+    folder : str
+        Absolute directory containing a same-name PLINK genotype trio.
+    is_binary, is_spectral_decorrelated : bool
+        Historical outcome and downstream analysis options.
+    do_reconstruction, extract_only : bool
+        Train only when requested. Stop after saving weights if extract_only.
+
+    Returns
+    -------
+    None
+        Writes model and weight outputs under folder. PLINK or model errors
+        propagate. The isolated association workflow runs outside this function.
     """
-    Process a single folder.
-    """
-    # Save the initial working directory
+    # Training scripts use their working directory to locate and save models.
     initial_cwd = os.getcwd()
 
     # Folder and file prefixes
@@ -43,16 +80,18 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
     print(f"Processing folder: {folder} with phenotype_type={phenotype_type}")
 
     try:
-        # Step 1: Change to folder and prune SNPs
+        # Step 1. Select variants for learning with a 50-SNP window, step 5 and r² of 0.2.
         os.chdir(folder)
         run_command([PLINK_PATH, "--bfile", geno_prefix, "--indep-pairwise", "50", "5", "0.2", "--allow-no-sex","--out", geno_prefix])
         run_command([PLINK_PATH, "--bfile", geno_prefix, "--extract", f"{geno_prefix}.prune.in", "--make-bed", "--out",
                      pruned_prefix])
 
-        # Step 2: Convert pruned genotype data to raw format
+        # Step 2. Export additive dosages. The BED used at association remains untouched.
         run_command([PLINK_PATH, "--bfile", pruned_prefix, "--recodeA", "--out", pruned_prefix])
         raw_file = f"{pruned_prefix}.raw"
 
+        # The historical command replaces every literal NA in the RAW text
+        # with zero. Check headers and IDs as well as missing calls before use.
         if sys.platform == "darwin":
             # macOS requires an empty string for the backup extension
             replace_command = f"sed -i '' 's/NA/0/g' {raw_file}"
@@ -62,12 +101,12 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
         subprocess.run(replace_command, shell=True, check=True)
 
 
-        # Optional reconstruction and weight extraction block
+        # Step 3. Run the VAE and AE only when explicitly requested.
         if do_reconstruction:
             run_command([PYTHON_PATH, VAE_PATH, f"{pruned_prefix}.raw", f"{pruned_prefix}.bim", phenotype_type])
             run_command([PYTHON_PATH, AE_PATH, f"{pruned_prefix}.raw", f"{pruned_prefix}.bim", phenotype_type])
 
-        # Step 4: Merge encoder and decoder weights
+        # Step 4. The ED helper expects the encoder and decoder keys in identical order.
         if is_binary:
             output_weights_folder = os.path.join(folder, "output_weights", "hopt")
         else:
@@ -85,7 +124,7 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
             ],
         )
 
-        # Step 5: Add SHAP weights to the weight types
+        # Step 5. Stage the AE export under the filename resolved by saved_weights().
         shap_weights_file = os.path.join(
             folder,
             f"model_outputs/hopt_AE/shap_values_{pruned_prefix}.raw/{pruned_prefix}_merged_snp_and_weights.csv"
@@ -96,18 +135,18 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
         shap_dest_file = os.path.join(output_weights_folder, f"{pruned_prefix}_shap_weights.tsv")
         shutil.copy(shap_weights_file, shap_dest_file)
         print(f"Copied SHAP weights from {shap_weights_file} to {shap_dest_file}")
+        # Fresh isolated fits return here. Their association runs are dispatched
+        # after the finally block restores the caller's working directory.
+        if extract_only:
+            return
 
-        # Step 6: Use pre-cloned `bas_pipeline`
+        # Step 6. The historical workflow copies MOKA into the cohort folder.
         pipeline_path = os.path.join(folder, "moka_pipeline")
-        #No need to remove existing directory, as we are copying from a pre-cloned version
-        # if os.path.exists(pipeline_path):
-        #     print(f"Removing existing directory: {pipeline_path}")
-        #     shutil.rmtree(pipeline_path)
 
         print(f"Copying pre-cloned bas_pipeline from {BAS_PIPELINE_PATH} to {pipeline_path}")
-        # shutil.copytree(BAS_PIPELINE_PATH, pipeline_path,dirs_exist_ok=True)
 
         def ignore_git(dir, files):
+            """Exclude repository metadata when the legacy workflow copies MOKA."""
             return ['.git'] if '.git' in files else []
 
         shutil.copytree(
@@ -115,7 +154,7 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
             dirs_exist_ok=True,
             ignore=ignore_git
         )
-        # Copy genotype files to bas_pipeline/genotype_data/
+        # The original trio supplies association genotypes. Scores cover the pruned subset.
         genotype_data_path = os.path.join(pipeline_path, "genotype_data")
         os.makedirs(genotype_data_path, exist_ok=True)
 
@@ -125,7 +164,7 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
             shutil.copy(src_file, dest_file)
         print(f"Copied genotype files to {genotype_data_path}")
         if is_spectral_decorrelated:
-        # Define weight types including SHAP weights
+            # A suffix labels the run. Confirm the effective spectral setting in MOKA.
             weight_types = [
                 ("enc_sd", f"{pruned_prefix}_encoder_snp_and_weights.tsv"),
                 ("dec_sd", f"{pruned_prefix}_decoder_snp_and_weights.tsv"),
@@ -148,15 +187,12 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
             shutil.copy(src_path, dest_path)
             print(f"Copied {weight_type} weights to {dest_path}")
 
-        # Step 7: Update configuration file and run Snakemake
+        # Step 7. Each historical method mutates the staged configuration.
+        # The legacy launcher sets is_spectral_decorrelated while MOKA reads
+        # spectral_decorrelated. Verify that key before interpreting a run.
         os.chdir(pipeline_path)
         config_file = os.path.join("config", "config.yaml")
-        # template_file = os.path.join("config", "config-tmpl.yaml")
-        # shutil.copy(template_file, config_file)
-        # print(f"Copied template config file to {config_file}")
-
-        # Run Snakemake for each weight type
-        # Run Snakemake for each weight type
+        # Failures are logged per method. Verify all four merged files afterward.
         for weight_type, weights_file in weight_types:
             try:
                 run_command(
@@ -184,8 +220,18 @@ def process_folder(folder, is_binary=True,is_spectral_decorrelated=True,do_recon
         os.chdir(initial_cwd)
 
 def get_plink_binary(provided_path=None):
-    """
-    Returns the path to the PLINK binary. If not provided and not found in PATH, downloads and unzips PLINK.
+    """Locate PLINK for the historical preprocessing workflow.
+
+    Parameters
+    ----------
+    provided_path : str, optional
+        Preferred executable path.
+
+    Returns
+    -------
+    str
+        Executable path. The legacy download fallback propagates errors.
+        Association-only jobs require installed PLINK and bypass this helper.
     """
     if provided_path:
         if os.path.isfile(provided_path) and os.access(provided_path, os.X_OK):
@@ -222,7 +268,30 @@ if __name__ == "__main__":
     parser.add_argument("--spectral", action="store_true", help="Enable spectral decorrelation (default: disabled)")
     parser.add_argument("--reconstruction", action="store_true", help="Enable genotype reconstruction")
     parser.add_argument("--plink-path", type=str, default=None, help="Path to PLINK binary (default: auto-download if not found)")
+    association.add_options(parser)
     args = parser.parse_args()
+
+    # Dispatch before PLINK discovery and process_folder so association-only
+    # cannot trigger a download, prune the input or regenerate weights.
+    if association.requested(args):
+        try:
+            association.validate(args)
+            prefix = association.input_prefix(args.folder_name)
+            if args.reconstruction:
+                # Keep an explicitly requested new fit away from any saved model.
+                root = (args.output_dir or Path("results")).resolve()
+                root.mkdir(exist_ok=True, parents=True)
+                fresh = Path(tempfile.mkdtemp(prefix="training-", dir=root)) / prefix.name
+                fresh.mkdir()
+                for ext in ("bed", "bim", "fam"):
+                    (fresh / f"{prefix.name}.{ext}").symlink_to(str(prefix) + "." + ext)
+                PLINK_PATH = get_plink_binary(args.plink_path)
+                process_folder(str(fresh), not args.quantitative, False, True, extract_only=True)
+                prefix = fresh / prefix.name
+            association.run_association(args, prefix)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        sys.exit(0)
 
     folder_name = args.folder_name
     is_binary = not args.quantitative

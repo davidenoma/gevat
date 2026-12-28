@@ -1,3 +1,10 @@
+"""Train a joint reconstruction and binary prediction model on a PLINK RAW file.
+
+Run with --help for the classification options. This experiment uses
+phenotype labels during training and has its own loss coefficients.
+For the E and D association scores use gevat_main.py.
+"""
+
 import os
 import argparse
 
@@ -10,7 +17,7 @@ os.environ['XLA_FLAGS'] = '--xla_gpu_autotune_level=0 --xla_gpu_strict_conv_algo
 os.environ['TF_GPU_ALLOCATOR'] = 'cuda_malloc_async'
 os.environ['TF_CUDNN_USE_AUTOTUNE'] = '0'
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
-# Force eager execution for debugging
+# Disable oneDNN optimizations before TensorFlow initializes.
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 
 import numpy as np
@@ -921,7 +928,7 @@ def main():
     phenotype = data['PHENOTYPE'].values
     genotype_data = data.iloc[:, 6:].values
 
-    # Convert labels: 1 (control) -> 0, 2 (case) -> 1
+    # Require 1/2 labels upstream. Any other code, including -9, maps to a case.
     labels = np.where(phenotype == 1, 0, 1)
 
     # Split data: hold out independent test set first
@@ -929,7 +936,8 @@ def main():
         genotype_data, labels, test_size=args.test_size, random_state=42, stratify=labels
     )
 
-    # Normalize using StandardScaler
+    # Fit on the development partition only. The CV routine also fits
+    # a separate scaler to each fold's training rows.
     scaler = StandardScaler()
     X_trainval_scaled = scaler.fit_transform(X_trainval)
     X_test_scaled = scaler.transform(X_test)
@@ -987,7 +995,8 @@ def main():
                 'Joint VAE+Classifier'
             )
 
-        # Cross-validation
+        # Reuse the selected hyperparameters across folds. When tuning is
+        # enabled, the held-out test set remains outside both tuning and CV.
         if args.run_cv:
             cv_results_joint, fold_predictions = run_cross_validation(
                 X_trainval_scaled, y_trainval,

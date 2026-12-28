@@ -1,3 +1,10 @@
+"""Fit classifiers to VAE latent means from a binary PLINK RAW file.
+
+Run in a separate working directory. The script reads argv and starts work
+on import. The VAE checkpoint path is shared with pooled reconstruction
+experiments. This entry point reports prediction metrics.
+"""
+
 import os
 import sys
 
@@ -38,9 +45,8 @@ snp_data_loc = sys.argv[1]
 X_train, X_test, snp_data, phenotype, y_train, y_test = load_real_genotype_data(snp_data_loc)
 scaler = StandardScaler()
 
-# X_train = scaler.fit_transform(X_train)
-# X_test = scaler.transform(X_test)
-# Convert labels: 1 to 0 and 2 to 1
+# The VAE receives the original dosages. Standardization is applied later
+# to latent means. Require 1/2 labels upstream as all non-1 values map to 1.
 y_train = np.where(y_train == 1, 0, 1)
 y_test = np.where(y_test == 1, 0, 1)
 phenotype = np.where(phenotype == 1, 0, 1)
@@ -85,7 +91,7 @@ class VAE(tf.keras.Model):
 
 @keras.saving.register_keras_serializable(package="Custom", name="vae_loss")
 def vae_loss(encoder):
-    """Return a loss function that captures the VAE loss."""
+    """Combine mean dosage reconstruction error (MSE) and mean latent KL."""
     @keras.saving.register_keras_serializable(name="loss")
     def loss(x, x_reconstructed):
         z_mean, z_log_var = tf.split(encoder(x), num_or_size_splits=2, axis=1)
@@ -135,14 +141,10 @@ def create_vae_model(input_dim, num_hidden_layers_encoder, num_hidden_layers_dec
     return vae
 
 def save_model(model: tf.keras.Model, snp_data_loc: str,  override: bool = True):
-    """
-    Save a TensorFlow model to a specified location.
+    """Save model_cc_com_qt/<RAW stem>.keras, overwriting by default.
 
-    Args:
-        model (tf.keras.Model): The model to save.
-        snp_data_loc (str): The path of the SNP data location.
-        model_name (str): The name of the model to append to the filename.
-        override (bool): If True, overwrite the existing file. Defaults to False.
+    With override=False an existing checkpoint raises FileExistsError.
+    Only the RAW basename determines the filename.
     """
     directory = f"{os.getcwd()}/model_cc_com_qt"
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
@@ -194,7 +196,8 @@ vae_space = {
                                            int(X_train.shape[1] * 0.5)])
 }
 
-# Load or train the best VAE model with error handling
+# A missing or unreadable checkpoint triggers a new fit. The save below
+# can replace an existing checkpoint after a failed load.
 try:
     best_vae_model = load_model(snp_data_loc)
 except Exception as e:
@@ -212,7 +215,7 @@ if not best_vae_model:  # Hyperparameter optimization for VAE
     # Create and compile the best VAE model using the best hyperparameters
     best_vae_model = create_vae_model(input_dim=X_train.shape[1], **best_vae_hyperparameters)
 
-    # Train the best VAE model on the entire dataset
+    # Reserve a quarter of X_train for validation. X_test stays separate.
     best_vae_history = best_vae_model.fit(X_train, X_train, epochs=best_vae_hyperparameters['epochs'],
                                           batch_size=best_vae_hyperparameters['batch_size'],
                                           validation_split=0.25)
@@ -240,14 +243,14 @@ utils.save_r2_scores(snp_data_loc, r2_test, r2_whole, hopt=hopt)
 print("MSE (Whole):", mse_whole)
 print("R² (Whole):", r2_whole)
 
-# Perform cross-validation
+# Summarize reconstruction across folds with one fixed VAE.
 avg_mse_test, avg_r2_test = utils.cross_validate_vae(snp_data, best_model)
 
 # Save cross-validation metrics
 utils.save_mse_values_cv(snp_data_loc, avg_mse_test, hopt=hopt)
 utils.save_r2_scores_cv(snp_data_loc, avg_r2_test, hopt=hopt)
 
-# Extract latent vectors
+# Use the encoder's mean vector for classification, without sampling noise.
 encoder = best_vae_model.encoder
 z_mean_full, _ = tf.split(encoder.predict(snp_data), num_or_size_splits=2, axis=1)
 print(_,z_mean_full)

@@ -1,3 +1,5 @@
+"""Edit the historical staged MOKA YAML file. Isolated runs build their own configuration."""
+
 import yaml
 import argparse
 
@@ -5,12 +7,17 @@ def update_config(config_path, updates):
     """
     Update the given YAML configuration file with new values.
 
-    Parameters:
-    - config_path (str): Path to the YAML file.
-    - updates (dict): Dictionary containing key-value pairs to update in the config.
+    Parameters
+    ----------
+    config_path : str
+        Path to a staged YAML configuration file.
+    updates : dict
+        Settings including native lists, integers and booleans for adjustment.
 
-    Returns:
-    - None
+    Returns
+    -------
+    None
+        Rewrites the specified configuration in place. Parse and IO errors propagate.
     """
     # Load the existing configuration
     with open(config_path, 'r') as file:
@@ -42,7 +49,12 @@ if __name__ == "__main__":
     # Parse updates into a dictionary
     updates_dict = {}
     for update in args.updates:
-        key, value = update.split("=")
+        key, value = update.split("=", 1)
+        # Preserve native YAML types for boolean switches, lists and the PC
+        # count while leaving historical filename and label strings intact.
+        if key in {"association_only", "use_covariates", "include_sex", "compute_pcs",
+                   "covariates", "categorical_covariates", "n_pcs"}:
+            value = yaml.safe_load(value)
         updates_dict[key] = value
 
     # Update the configuration file

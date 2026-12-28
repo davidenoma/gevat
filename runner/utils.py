@@ -1,3 +1,9 @@
+"""Shared RAW loaders, fixed-model diagnostics and GEVAT variant exports.
+
+The order of all M feature columns must agree with the checkpoint. Keep
+the RAW header, BIM, logs and weights together for later alignment checks.
+"""
+
 import os
 import subprocess
 
@@ -12,7 +18,7 @@ import tensorflow as tf
 import numpy as np
 from sklearn.model_selection import KFold
 
-# Set global seed (consistent across runs)
+# Model randomness is separate from the random_state used to split people.
 import random
 SEED = 11
 os.environ['PYTHONHASHSEED'] = str(SEED)
@@ -26,14 +32,18 @@ except Exception:
 
 
 def extract_phenotype(genotype_file):
-    """
-    Extracts the phenotype column from the .raw genotype file, skipping the header.
+    """Read the sixth field of a PLINK additive file in row order.
 
-    Parameters:
-        genotype_file (str): The path to the genotype file (without the .raw extension).
+    Parameters
+    ----------
+    genotype_file : str
+        Trusted, shell-safe filename including the .raw extension. The file
+        must start with the six PLINK metadata columns and one header row.
 
-    Returns:
-        pd.Series: A pandas Series containing the phenotype values.
+    Returns
+    -------
+    pandas.Series
+        N numeric phenotypes. Invalid numeric fields raise a conversion error.
     """
     # Construct the awk command to extract the phenotype column, skipping the header
     awk_command = f"awk -F' ' 'NR > 1 {{print $6}}' {genotype_file}"
@@ -50,20 +60,25 @@ def extract_phenotype(genotype_file):
     return phenotype
 
 def load_real_genotype_data(snp_data_loc):
-    """
-    Loads genotype data from a file, processes SNP IDs to remove suffixes,
-    removes invalid SNPs, extracts the phenotype, and splits the data into
-    training and testing sets.
+    """Split all individuals for quantitative or pooled reconstruction.
 
-    Parameters:
-        snp_data_loc (str): The path to the SNP data file.
-    Returns:
-        X_train, X_test, snp_data, phenotype, y_train, y_test (tuple): The train-test split data and the full dataset.
+    Parameters
+    ----------
+    snp_data_loc : str
+        Space-delimited PLINK RAW file. Supply integer dosages with missing
+        calls already handled. This loader does no scaling or variant QC.
 
+    Returns
+    -------
+    X_train, X_test, snp_data : pandas.DataFrame
+        The 80% and 20% partitions and the N by M feature matrix. RAW allele
+        suffixes are retained. The split uses random_state=42.
+    phenotype, y_train, y_test : pandas.Series
+        Numeric phenotype in full, training and test row order, respectively.
+        The reconstruction objective uses only the genotypes.
     """
     # Extract the phenotype column using the extract_phenotype function
     print(snp_data_loc)
-    # sys.exit()
     phenotype = extract_phenotype(snp_data_loc)
 
     chunk_size = 1000
@@ -96,6 +111,25 @@ def load_real_genotype_data(snp_data_loc):
 
 
 def load_real_genotype_data_case_control(snp_data_loc):
+    """Load the case subset used for binary reconstruction.
+
+    Parameters
+    ----------
+    snp_data_loc : str
+        Space-delimited PLINK RAW file with integer dosages and binary
+        phenotype coded 1 for controls and 2 for cases.
+
+    Returns
+    -------
+    X_train, X_test, snp_data : pandas.DataFrame
+        An 80/20 split and the full eligible matrix, each with M SNP columns.
+        When a 2 occurs, only rows coded 2 enter these matrices. Otherwise the
+        historical fallback retains every row. Check the code counts first.
+
+    Notes
+    -----
+    The later association test obtains both cases and controls from the FAM.
+    """
     chunk_size = 1000
     # Columns to skip during reading
     columns_to_skip = ['FID', 'IID', 'PAT', 'MAT', 'SEX']
@@ -105,7 +139,6 @@ def load_real_genotype_data_case_control(snp_data_loc):
     reader = pd.read_csv(snp_data_loc, sep=" ", usecols=lambda column: column not in columns_to_skip,
                          dtype='int8', chunksize=chunk_size, verbose=True)
     i = 0
-    # Identify columns containing at least one -9 and remove those SNPS
     for chunk in reader:
         snp_data = pd.concat([snp_data, chunk])
 
@@ -118,12 +151,11 @@ def load_real_genotype_data_case_control(snp_data_loc):
     else:
         # Handle the case where 'PHENOTYPE' column is not present
         pass
-    # # Reset index
+    # Reset positions after subsetting. Original sample keys remain in the FAM.
     snp_data.reset_index(inplace=True, drop=True)
-    # snp_data = snp_data.dropna(axis=1)
     print("Snp data shape:", snp_data.shape)
     print("Done loading the recoded genotype")
-    # Preprocess the SNP data (standardization and train-test split)
+    # Split unscaled allele counts using the same seed as the pooled loader.
     X_train, X_test, = train_test_split(snp_data, test_size=0.2, random_state=42)
 
     return X_train, X_test, snp_data
@@ -131,12 +163,11 @@ def load_real_genotype_data_case_control(snp_data_loc):
 
 
 def save_summary(snp_data_loc, vae, hopt=None):
+    """Write separate encoder and decoder text summaries under model_outputs/<hopt>."""
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
     os.makedirs(output_folder, exist_ok=True)
-    # Writing model to file
-    # Write Encoder to summary
     with open(os.path.join(output_folder,
                            f'{os.path.splitext(os.path.basename(snp_data_loc))[0]}_encoder_model_summary.txt'),
               'w') as f:
@@ -154,54 +185,73 @@ def save_summary(snp_data_loc, vae, hopt=None):
 
 
 def extract_decoder_reconstruction_weights(vae):
-    # Instead i extract the decoder weights because I
-    # want the representation learning be close to the reconstructions
+    """Compute one signed decoder score per reconstructed variant.
+
+    Parameters
+    ----------
+    vae : fitted VAE
+        Its final dense layer must have an H by M kernel followed by an
+        M-element bias, where H is the final hidden width.
+
+    Returns
+    -------
+    list of float
+        M column sums in reconstruction order. The bias is excluded.
+        Opposite-signed connections can cancel before kernel weighting.
+    """
     decoder_weights = vae.decoder.get_weights()
-    # print('Decoder weights',decoder_weights)
     decoder_weight_paths = vae.decoder.get_config
 
     decoder_layers = vae.decoder.layers
-    # Print the layer configurations at runtime
+    # Print layer names and types so the selected projection can be checked.
     for layer in decoder_layers:
         print(f"Layer: {layer.name}")
         print(f"Type: {layer.__class__.__name__}")
         print("Config:")
 
-    # print(decoder_weight_paths)
+    # Keras stores the final kernel and bias as the last two arrays.
     kernel_weights_for_2nd_to_last_neuron = decoder_weights[-2]
     feature_importance = []
     print([w.shape for w in decoder_weights])  # Print shapes of all layers' weights
-    print(len(decoder_weights))  # Print shapes of all layers' weights
+    print(len(decoder_weights))
     kernel_weights_for_2nd_to_last_layer = decoder_weights[-2]
     print(kernel_weights_for_2nd_to_last_layer.shape)  # Should be 2D
 
     for i in range(kernel_weights_for_2nd_to_last_neuron.shape[1]):
-        # Get weights for the i-th latent dimension
-        weights = kernel_weights_for_2nd_to_last_neuron[:, i]  # Weights for the i-th neuron in that layer
-        # Calculate the absolute sum of weights for each feature
+        weights = kernel_weights_for_2nd_to_last_neuron[:, i]
         sum_weights_for_layer = np.sum(weights)
         feature_importance.append(sum_weights_for_layer)
     return feature_importance
 
 
 def extract_encoder_weights(vae):
-    # Instead i extract the decoder weights because I
-    # want the representation learning be close to the reconstructions
+    """Compute one signed encoder score per input variant.
+
+    Parameters
+    ----------
+    vae : fitted VAE
+        The first encoder parameter must be an M by H input kernel.
+
+    Returns
+    -------
+    list of float
+        M row sums, each over the first H hidden units. Preserve RAW order
+        when attaching these scores to variant IDs.
+    """
     encoder_weights = vae.encoder.get_weights()
 
     kernel_weights_for_first_neuron = encoder_weights[0]
     feature_importance = []
     print('Encoder Size', kernel_weights_for_first_neuron.shape)
     for i in range(kernel_weights_for_first_neuron.shape[0]):
-        # Get weights for the i-th latent dimension
-        weights = kernel_weights_for_first_neuron[i]  # Weights for the i-th neuron in that layer
-        # Calculate the absolute sum of weights for each feature
+        weights = kernel_weights_for_first_neuron[i]
         sum_weights_for_layer = np.sum(weights)
         feature_importance.append(sum_weights_for_layer)
     return feature_importance
 
 
 def save_plots(history, snp_data_loc, hopt=None):
+    """Write a PNG of the Keras training history under model_outputs/<hopt>."""
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -223,15 +273,21 @@ def save_plots(history, snp_data_loc, hopt=None):
 def save_classifier_metrics(snp_data_loc, accuracy, auc, ind_test_accuracy,
                             ind_test_auc,
                          hopt=None):
-    """
-    Save the classifier metrics including accuracy, AUC, and R² to a file.
+    """Write classifier accuracy and area under the ROC curve.
 
-    Parameters:
-    snp_data_loc (str): Location of the SNP data.
+    Parameters
+    ----------
+    snp_data_loc : str
+        RAW path supplying the output stem.
+    accuracy, auc, ind_test_accuracy, ind_test_auc : float
+        Validation accuracy and AUC followed by the held-out pair.
+    hopt : str, optional
+        Subdirectory of model_outputs.
 
-    accuracy (float): Validation accuracy score.
-    auc (float): Validation AUC score.
-    hopt (str): Optional hyperparameter optimization identifier.
+    Returns
+    -------
+    None
+        Writes <stem>_classifier_metrics.txt, replacing an existing report.
     """
     output_folder = "model_outputs"
 
@@ -253,13 +309,35 @@ def save_classifier_metrics(snp_data_loc, accuracy, auc, ind_test_accuracy,
 
 
 def obtain_snps_and_weights(X_train, feature_importance, bim, snp_data_loc, feature_type, hopt=None):
+    """Attach BIM coordinates to the M scores in additive RAW feature order.
+
+    Parameters
+    ----------
+    X_train : pandas.DataFrame
+        Training individuals by M SNP columns with single-base allele suffixes.
+    feature_importance : sequence of float
+        Exactly one score per feature, in the same order.
+    bim : pandas.DataFrame
+        Six PLINK variant fields in BIM order. Column labels are changed in place.
+    snp_data_loc : str
+        RAW filename supplying the output stem.
+    feature_type : str
+        Score source, typically encoder or decoder.
+    hopt : str, optional
+        Subdirectory of output_weights.
+
+    Returns
+    -------
+    None
+        Writes a comma-delimited <stem>_<feature_type>_snp_and_weights.tsv.
+        The inner join omits unmatched IDs and may expand duplicate IDs.
+        Verify row counts and coordinates before association.
+    """
     original_feature_names = X_train.columns
     rep_weights_and_snps = dict(zip(original_feature_names, feature_importance))
-    # print(rep_weights_and_snps)
     df_rep_weights_and_snps = pd.DataFrame(rep_weights_and_snps.items(), columns=['SNP_ID', 'Weight'])
     df_rep_weights_and_snps['SNP_ID'] = df_rep_weights_and_snps['SNP_ID'].str[:-2]
-    # Read the bim file
-
+    # BIM columns five and six are allele codes. Only ID and coordinates are exported.
     bim.columns = ['Chromosome', 'SNP_ID', 'Start', 'Position', 'Ref', 'Alt']
     # Merge the two dataframes based on SNP_ID
     merged_data = pd.merge(df_rep_weights_and_snps, bim, how="inner", on='SNP_ID')
@@ -278,6 +356,21 @@ def obtain_snps_and_weights(X_train, feature_importance, bim, snp_data_loc, feat
 
 
 def evaluate_r2(original, reconstructed):
+    """Calculate the runner's reconstruction score separately for each column.
+
+    Parameters
+    ----------
+    original, reconstructed : array-like of shape (N, M)
+        Observed and predicted dosages in identical row and variant order.
+
+    Returns
+    -------
+    array-like of shape (M,)
+        One minus residual sum of squares divided by the centered sum of
+        squares. The implementation calls np.mean(original) without an axis.
+        Its centering can depend on the input type and pandas version.
+        A zero denominator can produce a nonfinite result.
+    """
     ss_res = np.sum((original - reconstructed) ** 2, axis=0)
     ss_total = np.sum((original - np.mean(original)) ** 2, axis=0)
     rsquared = 1 - (ss_res / ss_total)
@@ -287,15 +380,17 @@ def evaluate_r2(original, reconstructed):
 
 
 def compute_rmse(y_true, y_pred):
-    """
-    Compute Root Mean Squared Error (RMSE) between true and predicted values.
+    """Compute the square root of the mean squared dosage error.
 
-    Parameters:
-        y_true (np.ndarray or pd.DataFrame): True values.
-        y_pred (np.ndarray or pd.DataFrame): Predicted values.
+    Parameters
+    ----------
+    y_true, y_pred : array-like of shape (N, M)
+        Observed and reconstructed genotypes in identical sample and SNP order.
 
-    Returns:
-        float: RMSE score.
+    Returns
+    -------
+    float
+        RMSE across entries. The VAE runner squares this value to report MSE.
     """
     if isinstance(y_true, pd.DataFrame):
         y_true = y_true.values
@@ -305,14 +400,7 @@ def compute_rmse(y_true, y_pred):
     return np.sqrt(mean_squared_error(y_true, y_pred))
 
 def save_model(model, snp_data_loc, override=False):
-    """
-    Save a TensorFlow model.
-
-    Args:
-    - model: The TensorFlow model to be saved.
-    - snp_data_loc: The path to the SNP data file used for naming the model.
-    - override: If True, override the existing model file with the new one. If False, raise an error if the file exists.
-    """
+    """Write a Keras model under model/ using the RAW stem. Existing fits require override."""
     directory = f"{os.getcwd()}/model"
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     os.makedirs(directory, exist_ok=True)
@@ -321,36 +409,39 @@ def save_model(model, snp_data_loc, override=False):
     if os.path.exists(filepath) and not override:
         raise FileExistsError(f"The file {filename} already exists. Set override=True to overwrite.")
     model.save(filepath)
-    # keras.models.save_model(model, filepath)
 
 
-# from tensorflow.keras.models import load_model
-# from tensorflow.keras.utils import get_custom_objects
-#
-# # Register custom objects
-# get_custom_objects().update({'vae_loss': vae_loss})
 def load_model(snp_data_loc):
-    """
-    Load a TensorFlow model if it exists.
-
-    Args:
-    - snp_data_loc: The path to the SNP data file used for naming the model.
-
-    Returns:
-    - model: The loaded TensorFlow model if it exists, otherwise returns None.
-    """
+    """Load a trusted Keras fit from model/ without safe mode, or return None if absent."""
 
     directory = f"{os.getcwd()}/model"
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     filepath = os.path.join(directory, filename)
     if os.path.exists(filepath):
         return keras.models.load_model(filepath, safe_mode=False)
-        # return tf.saved_model.load(filepath)
     else:
         return None
 
 def cross_validate_vae(snp_data, best_model, n_splits=5, random_state=11):
     # Initialize lists to store metrics for all folds
+    """Summarize reconstruction over shuffled partitions of one fitted VAE.
+
+    Parameters
+    ----------
+    snp_data : pandas.DataFrame
+        N eligible individuals by M original variant columns.
+    best_model : fitted VAE
+        Reused for every prediction. No new network is fitted in a fold.
+    n_splits, random_state : int
+        Number of folds and shuffle seed passed to KFold.
+
+    Returns
+    -------
+    tuple of float
+        Mean fold MSE and mean reconstruction score. Since the network may
+        have seen these individuals, use the original held-out split for an
+        estimate on data excluded from fitting.
+    """
     mse_train_list = []
     mse_val_list = []
     r2_train_list = []
@@ -375,7 +466,7 @@ def cross_validate_vae(snp_data, best_model, n_splits=5, random_state=11):
         mse_train = mean_squared_error(X_train, reconstructed_data_train)
         mse_val = mean_squared_error(X_val, reconstructed_data_val)
 
-        # Calculate standard R-squared
+        # Use the same reconstruction convention as in the initial split.
         r2_train = evaluate_r2(X_train, reconstructed_data_train)
         r2_val = evaluate_r2(X_val, reconstructed_data_val)
 
@@ -387,9 +478,7 @@ def cross_validate_vae(snp_data, best_model, n_splits=5, random_state=11):
 
 
     # Calculate average metrics over all folds
-    # avg_mse_train = np.mean(mse_train_list)
     avg_mse_val = np.mean(mse_val_list)
-    # avg_r2_train = np.mean(r2_train_list)
     avg_r2_val = np.mean(r2_val_list)
 
 
@@ -402,9 +491,22 @@ def cross_validate_vae(snp_data, best_model, n_splits=5, random_state=11):
 
 
 def cross_validate_classifier(X, y, model, n_splits=5, random_state=11):
-    """
-    Uses K-fold CV without re-using the previously fitted `best_model`.
-    The estimator is *cloned* (untrained) at every fold to avoid leakage.
+    """Refit a classifier on each stratified split of supplied features.
+
+    Parameters
+    ----------
+    X, y : array-like
+        N by d features and N binary labels.
+    model : estimator
+        Cloneable scikit-learn classifier or Keras model.
+    n_splits, random_state : int
+        Fold count and split seed.
+
+    Returns
+    -------
+    tuple of float
+        Mean accuracy and mean ROC AUC. Only the classifier is refitted.
+        Feature learning and upstream scaling are outside this function.
     """
     X, y = np.asarray(X), np.asarray(y)
     kf   = StratifiedKFold(n_splits=n_splits, shuffle=True,
@@ -443,6 +545,7 @@ def cross_validate_classifier(X, y, model, n_splits=5, random_state=11):
 
 
 def save_mse_values(snp_data_loc, mse_test, mse_whole, hopt=None, mse_train=None):
+    """Write test, whole and optional training MSE to model_outputs/<hopt>."""
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -465,6 +568,7 @@ def save_mse_values(snp_data_loc, mse_test, mse_whole, hopt=None, mse_train=None
 
 
 def save_mse_values_cv(snp_data_loc, mse_test, hopt=None):
+    """Write the fold mean to the same MSE path, replacing the initial split report."""
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -481,6 +585,7 @@ def save_mse_values_cv(snp_data_loc, mse_test, hopt=None):
 
 
 def save_r2_scores(snp_data_loc, r2test, r2whole, hopt=None, r2train=None):
+    """Write test, whole and optional training reconstruction scores to model_outputs/<hopt>."""
     output_folder = "model_outputs"
 
     if hopt:
@@ -503,6 +608,7 @@ def save_r2_scores(snp_data_loc, r2test, r2whole, hopt=None, r2train=None):
 
 
 def save_r2_scores_cv(snp_data_loc, r2test, hopt=None):
+    """Write the mean fold reconstruction score under model_outputs/cv/<hopt>."""
     output_folder = "model_outputs/cv"
 
     if hopt:

@@ -1,3 +1,12 @@
+"""Fit or reload the GEVAT VAE and export signed E and D scores.
+
+Usage from a fresh model directory
+    python /path/to/gevat/runner/gevat_main.py panel.raw panel.bim cc
+
+The three arguments are positional. This module starts work at import time.
+Use the single-folder launcher's --association-only path to reuse scores.
+"""
+
 import os
 import subprocess
 import sys
@@ -10,7 +19,8 @@ from matplotlib import pyplot as plt
 import utils
 from utils import load_real_genotype_data_case_control, load_real_genotype_data
 
-# Set global seed (consistent across runs)
+# Seed the Python, NumPy and TensorFlow draws. The split uses 42 in utils.
+# Hyperopt receives no explicit rstate, so retain the selected fit and logs.
 import random
 SEED = 11
 os.environ['PYTHONHASHSEED'] = str(SEED)
@@ -23,9 +33,6 @@ except Exception:
     pass
 
 
-# Set up environment
-# Find CUDA installation path using `whereis cuda` command
-
 os.environ['TF_XLA_FLAGS'] = '--tf_xla_enable_xla_devices'
 
 os.environ['TF_GPU_ALLOCATOR'] = 'cuda_malloc_async'
@@ -37,6 +44,11 @@ for device in physical_devices:
 
 @tf.keras.utils.register_keras_serializable(package="Custom", name="VAE")
 class VAE(tf.keras.Model):
+    """Map B rows of M dosages through a sampled d-dimensional latent code.
+
+    The encoder has 2d outputs per row. The first d encode the means and
+    the remaining d encode log variances. The decoder returns B by M values.
+    """
     def __init__(self, encoder, decoder, **kwargs):
         super(VAE, self).__init__(**kwargs)
         self.encoder = encoder
@@ -57,10 +69,12 @@ class VAE(tf.keras.Model):
         return cls(encoder=encoder, decoder=decoder)
 
     def reparameterize(self, mean, log_var):
+        """Draw one latent vector per row using elementwise Gaussian noise."""
         epsilon = tf.random.normal(shape=tf.shape(mean))
         return mean + tf.exp(0.5 * log_var) * epsilon
 
     def call(self, inputs):
+        """Reconstruct a batch. Prediction also samples the latent variable."""
         z_mean, z_log_var = tf.split(self.encoder(inputs), num_or_size_splits=2, axis=1)
         z = self.reparameterize(z_mean, z_log_var)
         reconstructed = self.decoder(z)
@@ -68,6 +82,20 @@ class VAE(tf.keras.Model):
 
 @tf.keras.utils.register_keras_serializable(package="Custom", name="vae_loss")
 def vae_loss(encoder):
+    """Build the reconstruction and Gaussian prior loss for Keras.
+
+    Parameters
+    ----------
+    encoder : tf.keras.Model
+        Network taking a B by M genotype matrix to B by 2d latent parameters.
+
+    Returns
+    -------
+    callable
+        Function of input and reconstruction matrices of equal shape. Its
+        scalar result is mean squared dosage error plus mean KL divergence
+        to a standard normal prior. Each term uses its own elementwise mean.
+    """
 
     def loss(x, x_reconstructed):
         z_mean, z_log_var = tf.split(encoder(x), num_or_size_splits=2, axis=1)
@@ -80,6 +108,28 @@ def vae_loss(encoder):
 
 def create_vae_model(input_dim, num_hidden_layers_encoder, num_hidden_layers_decoder, encoding_dimensions,
                      decoding_dimensions, activation, batch_size, epochs, learning_rate, latent_dim):
+    """Construct and compile one candidate for the VAE search.
+
+    Parameters
+    ----------
+    input_dim, latent_dim : int
+        Number of input variants M and sampled coordinates d.
+    num_hidden_layers_encoder, num_hidden_layers_decoder : int
+        Hidden layer counts, excluding the two output projections.
+    encoding_dimensions, decoding_dimensions : int
+        Units in each hidden layer of the respective network.
+    activation : str
+        Keras activation for encoder layers and decoder hidden layers.
+    batch_size, epochs : int
+        Trial settings consumed by the caller at fit time.
+    learning_rate : float
+        Step size for Adam.
+
+    Returns
+    -------
+    VAE
+        Untrained model with a linear M-unit output in RAW column order.
+    """
     encoder_layers = [input_dim] + [encoding_dimensions] * num_hidden_layers_encoder + [2 * latent_dim]
     encoder = tf.keras.Sequential([
         tf.keras.layers.Input(shape=(input_dim,)),
@@ -92,6 +142,7 @@ def create_vae_model(input_dim, num_hidden_layers_encoder, num_hidden_layers_dec
             tf.keras.layers.Dense(decoding_dimensions, activation=activation)
             for _ in range(num_hidden_layers_decoder)
         ],
+        # Integer dosages can reach 2. A linear output allows real-valued predictions.
         tf.keras.layers.Dense(input_dim, activation=None),
     ])
 
@@ -102,6 +153,7 @@ def create_vae_model(input_dim, num_hidden_layers_encoder, num_hidden_layers_dec
     return vae
 
 def save_model(model, snp_data_loc, directory, override=False):
+    """Save a Keras fit as <directory>/<RAW stem>.keras, refusing collisions by default."""
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     os.makedirs(directory, exist_ok=True)
     filepath = os.path.join(directory, filename)
@@ -111,6 +163,7 @@ def save_model(model, snp_data_loc, directory, override=False):
     model.save(filepath)
 
 def load_model(snp_data_loc, directory_loc):
+    """Return the matching VAE or None if absent. Incompatible checkpoints raise."""
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     filepath = os.path.join(directory_loc, filename)
     if os.path.exists(filepath):
@@ -124,7 +177,8 @@ def load_model(snp_data_loc, directory_loc):
         print('Now training...')
         return None
 
-# Load data
+# cc_com is the pooled binary VAE option. Only the separate choice of
+# association null model determines whether MOKA fits a logistic or linear model.
 directory = ""
 snp_data_loc = sys.argv[1]
 
@@ -140,6 +194,11 @@ else:
     directory = f"{os.getcwd()}/model"
 
 def objective(params):
+    """Score a Hyperopt parameter dict using the last validation loss.
+
+    Each trial fits a new model to the training genotypes, reserving 25%
+    of those rows for validation. The return dict contains loss and status.
+    """
     model = create_vae_model(input_dim=X_train.shape[1], **params)
     history = model.fit(X_train, X_train,
                         epochs=params['epochs'],
@@ -151,7 +210,8 @@ def objective(params):
 
 
 
-# Load or create VAE model with error handling
+# A matching filename takes precedence over a new search. Check the source
+# panel, alleles and feature order before reusing an existing checkpoint.
 try:
     best_model = load_model(snp_data_loc, directory)
 except Exception as e:
@@ -215,10 +275,11 @@ utils.save_r2_scores(snp_data_loc, r2_test, r2_whole, hopt=hopt)
 print("MSE:", mse_whole)
 print("R²:", r2_whole)
 
-# Perform cross-validation
+# This is a fold summary of one fitted VAE. No fold-specific training occurs.
 avg_mse_test, avg_r2_test = utils.cross_validate_vae(snp_data, best_model)
 
-# Save cross-validation metrics
+# The CV MSE writer reuses the preceding MSE filename. Keep the console log
+# to preserve the initial test and whole-data scores separately.
 utils.save_mse_values_cv(snp_data_loc, avg_mse_test, hopt=hopt)
 utils.save_r2_scores_cv(snp_data_loc, avg_r2_test, hopt=hopt)
 
@@ -227,9 +288,10 @@ utils.save_r2_scores_cv(snp_data_loc, avg_r2_test, hopt=hopt)
 feature_importance_decoder = utils.extract_decoder_reconstruction_weights(best_model)
 feature_importance_encoder = utils.extract_encoder_weights(best_model)
 
-# Load BIM file
+# In this runner pandas treats the first BIM line as column names.
+# A standard headerless BIM therefore loses its first record at the join.
+# Compare the exported IDs to the BIM as described in docs/training.md.
 bim = pd.read_csv(sys.argv[2], sep="\t")
-#
 # Obtain SNPs and weights for both decoder and encoder
 utils.obtain_snps_and_weights(X_train, feature_importance_decoder, bim, snp_data_loc, "decoder", hopt=hopt)
 utils.obtain_snps_and_weights(X_train, feature_importance_encoder, bim, snp_data_loc, "encoder", hopt=hopt)

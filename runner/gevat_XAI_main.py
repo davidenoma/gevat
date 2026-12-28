@@ -1,3 +1,9 @@
+"""Fit or reload the deterministic AE and export GEVAT-XAI weights.
+
+Pass a PLINK RAW file, matching tab-separated BIM and cc or quantitative.
+This script runs immediately. Loading an AE still triggers SHAP scoring.
+"""
+
 import os
 import sys
 import numpy as np
@@ -15,7 +21,7 @@ import matplotlib.pyplot as plt
 import utils
 from utils import save_summary, load_real_genotype_data_case_control, load_real_genotype_data
 
-# Set global seed (consistent across runs)
+# Seed model initialization and the SHAP row draw. The train/test split uses 42.
 import random
 SEED = 11
 os.environ['PYTHONHASHSEED'] = str(SEED)
@@ -33,6 +39,8 @@ print("Num GPUs Available: ", len(physical_devices))
 for device in physical_devices:
     tf.config.experimental.set_memory_growth(device, True)
 
+# Only quantitative selects the all-row loader. The VAE's cc_com option
+# does not select a pooled AE fit here.
 snp_data_loc = sys.argv[1]
 if sys.argv[3] == 'quantitative':
     X_train, X_test, snp_data, phenotype, y_train, y_test = load_real_genotype_data(snp_data_loc)
@@ -43,8 +51,24 @@ else:
 feature_names = X_train.columns
 
 
-# Function to sample 100 individuals without replacement until the data is exhausted
 def sample_until_exhausted(X, n_samples=100, num_samples=None):
+    """Draw disjoint full batches of individuals for SHAP.
+
+    Parameters
+    ----------
+    X : pandas.DataFrame
+        Training rows by variant columns, in model input order.
+    n_samples : int
+        Number of rows per batch. Must be positive.
+    num_samples : int or None
+        Maximum number of batches. A falsy value requests all full batches.
+
+    Returns
+    -------
+    list of pandas.DataFrame
+        Batches in draw order. A short remainder is discarded. Fewer than
+        n_samples training rows produce an empty list.
+    """
     remaining_indices = np.arange(X.shape[0])
     samples = []
     if num_samples:
@@ -63,16 +87,16 @@ def sample_until_exhausted(X, n_samples=100, num_samples=None):
     return samples
 
 
-# Sample until the dataset is almost exhausted
+# One full batch of 100 training rows is requested. With fewer rows,
+# no batch is drawn and the accumulator remains zero.
 samples = sample_until_exhausted(X_train, n_samples=100,num_samples=1)
 
-# Convert sampled data to NumPy array for SHAP compatibility
-# Initialize the cumulative sum array with the shape of the model's output
-sampled_shap_values_sum = np.zeros(len(feature_names))  # To accumulate the SHAP values
+# The accumulator has one entry per input SNP, regardless of latent dimension.
+sampled_shap_values_sum = np.zeros(len(feature_names))
 
 
-# Save model function
 def save_model(model: tf.keras.Model, snp_data_loc: str, override: bool = False):
+    """Save model_AE/<RAW stem>.keras or raise FileExistsError unless override is set."""
     directory = os.path.join(os.getcwd(), 'model_AE')
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     os.makedirs(directory, exist_ok=True)
@@ -85,8 +109,8 @@ def save_model(model: tf.keras.Model, snp_data_loc: str, override: bool = False)
     model.save(filepath)
 
 
-# Load model function
 def load_model(snp_data_loc):
+    """Return the saved AE for this RAW stem, or None if absent."""
     directory = os.path.join(os.getcwd(), 'model_AE')
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     filepath = os.path.join(directory, filename)
@@ -97,9 +121,9 @@ def load_model(snp_data_loc):
         return None
 
 
-# Define Autoencoder class
 @tf.keras.utils.register_keras_serializable(package="Custom", name="Autoencoder")
 class Autoencoder(tf.keras.Model):
+    """Reconstruct each B by M batch through deterministic encoder and decoder networks."""
     def __init__(self, encoder, decoder, **kwargs):
         super(Autoencoder, self).__init__(**kwargs)
         self.encoder = encoder
@@ -111,6 +135,7 @@ class Autoencoder(tf.keras.Model):
         return reconstructed
 
     def get_latent_space(self, inputs):
+        """Return B by d encoder activations for B rows of M genotype features."""
         return self.encoder(inputs)
 
     def get_config(self):
@@ -128,9 +153,30 @@ class Autoencoder(tf.keras.Model):
         return cls(encoder=encoder, decoder=decoder)
 
 
-# Function to create Autoencoder
 def create_autoencoder(input_dim, num_hidden_layers_encoder, num_hidden_layers_decoder, encoding_dimensions,
                        decoding_dimensions, activation, batch_size, epochs, learning_rate, latent_dim):
+    """Build an AE candidate for the SHAP workflow.
+
+    Parameters
+    ----------
+    input_dim, latent_dim : int
+        Variant count M and latent width d.
+    num_hidden_layers_encoder, num_hidden_layers_decoder : int
+        Number of internal layers on either side of the latent code.
+    encoding_dimensions, decoding_dimensions : int
+        Hidden units in the respective networks.
+    activation : str
+        Activation for the encoder and decoder hidden layers.
+    batch_size, epochs : int
+        Trial settings used by the caller during fitting.
+    learning_rate : float
+        Step size for Adam.
+
+    Returns
+    -------
+    Autoencoder
+        Compiled M-to-M reconstruction model with linear output and MSE loss.
+    """
     encoder_layers = [input_dim] + [encoding_dimensions] * num_hidden_layers_encoder + [latent_dim]
     encoder = tf.keras.Sequential([
         tf.keras.layers.Input(shape=(input_dim,)),
@@ -153,6 +199,11 @@ def create_autoencoder(input_dim, num_hidden_layers_encoder, num_hidden_layers_d
 
 
 def objective(params):
+    """Return the final training loss and Hyperopt status for one trial.
+
+    Early stopping follows validation loss. Ranking uses the final training
+    loss, which differs from the VAE selection rule.
+    """
     model = create_autoencoder(input_dim=X_train.shape[1], **params)
     history = model.fit(X_train, X_train, epochs=params['epochs'], batch_size=params['batch_size'],
                         validation_split=0.25,
@@ -193,8 +244,7 @@ if not best_model:
 shap_save_dir = f"model_outputs/hopt_AE/shap_values_{os.path.basename(snp_data_loc)}"
 os.makedirs(shap_save_dir, exist_ok=True)
 
-#reconstruction of the data splits
-# Reconstruction of the data splits
+# Evaluate the same AE on each split and on all eligible rows.
 reconstructed_data_test = best_model.predict(X_test)
 reconstructed_data_train = best_model.predict(X_train)
 reconstructed_full_data = best_model.predict(snp_data)
@@ -236,8 +286,7 @@ print("R² (Test):", r2_test)
 print("R² (Whole):", r2_whole)
 
 
-# print(samples)
-# Loop through samples, calculate SHAP values, and accumulate
+# The same batch serves as both DeepExplainer background and evaluation data.
 for i, X_sample in enumerate(samples):
     X_sample_np = X_sample.to_numpy()
 
@@ -245,10 +294,12 @@ for i, X_sample in enumerate(samples):
     explainer = shap.DeepExplainer(best_model.encoder, X_sample_np)
     shap_values = explainer.shap_values(X_sample_np,check_additivity=False)
 
-    # Average across the latent space dimension (axis=-1) to get SHAP values per feature
+    # Element zero has different meanings across SHAP versions. For an
+    # array shaped (people, SNPs, outputs) it selects the first person.
+    # For a list of per-output matrices it selects the first output.
     shap_values_mean = np.mean(np.abs(shap_values[0]), axis=-1)
 
-    # Check if the SHAP values shape matches the expected shape
+    # A skipped batch contributes nothing. Check the log and table for zeros.
     if shap_values_mean.shape != sampled_shap_values_sum.shape:
         print(f"Skipping sample {i} due to shape mismatch: {shap_values_mean.shape} vs {sampled_shap_values_sum.shape}")
         continue
@@ -256,27 +307,26 @@ for i, X_sample in enumerate(samples):
     # Accumulate SHAP values
     sampled_shap_values_sum += shap_values_mean
 
-    # Save SHAP values for the current sample
-
-    # Save SHAP values for the current sample
+    # Keep RAW labels in the batch file so feature order can be checked.
     cleaned_feature_names = feature_names
     shap_df = pd.DataFrame({'SNP_ID': cleaned_feature_names, 'Weight': shap_values_mean})
     shap_df.to_csv(os.path.join(shap_save_dir, f'shap_values_sample_{i}.csv'), index=False)
 
 # Save cumulative SHAP values as CSV
 shap_df_total = pd.DataFrame({'SNP_ID': feature_names, 'Weight': sampled_shap_values_sum})
-# shap_df_total.to_csv(os.path.join(shap_save_dir, f'shap_values_total_sum_{os.path.basename(snp_data_loc)}.csv'), index=False)
+# The BIM has six fields and no header. Keep its first variant.
 bim_file_path = sys.argv[2]
 bim = pd.read_csv(bim_file_path, sep="\t", header=None)
 bim.columns = ['Chromosome', 'SNP_ID', 'Start', 'Position', 'Ref', 'Alt']
 print(shap_df_total,shap_df_total.shape)
 print(bim,bim.shape)
+# Removing two characters assumes an additive RAW suffix such as "_A".
 shap_df_total['SNP_ID'] = shap_df_total['SNP_ID'].str[:-2]
 # Merge SHAP results with BIM file
 merged_data = pd.merge(shap_df_total, bim, how="inner", on="SNP_ID")
 merged_data = merged_data[['SNP_ID', 'Chromosome', 'Position', 'Weight']]
 print(merged_data,merged_data.shape)
-# Save merged datac
+# The folder launcher copies this CSV to the saved XAI weight location.
 output_file = os.path.join(shap_save_dir, f'{os.path.splitext(os.path.basename(snp_data_loc))[0]}_merged_snp_and_weights.csv')
 merged_data.to_csv(output_file, index=False)
 
