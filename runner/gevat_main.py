@@ -50,11 +50,26 @@ class VAE(tf.keras.Model):
     the remaining d encode log variances. The decoder returns B by M values.
     """
     def __init__(self, encoder, decoder, **kwargs):
+        """Connect a Gaussian encoder and a dosage decoder.
+
+        Parameters
+        ----------
+        encoder : tf.keras.Model
+            Maps M SNP dosages to d means followed by d log variances.
+        decoder : tf.keras.Model
+            Maps a sampled d-vector back to the same M SNPs in input order.
+        **kwargs
+            Base Keras model options such as name and dtype.
+        """
         super(VAE, self).__init__(**kwargs)
         self.encoder = encoder
         self.decoder = decoder
 
     def get_config(self) -> dict:
+        """Return a Keras configuration dict with serialized encoder and decoder.
+
+        Keras stores the learned parameter arrays separately in the checkpoint.
+        """
         config = super(VAE, self).get_config()
         config.update({
             'encoder': tf.keras.utils.serialize_keras_object(self.encoder),
@@ -64,17 +79,46 @@ class VAE(tf.keras.Model):
 
     @classmethod
     def from_config(cls, config: dict) -> 'VAE':
+        """Rebuild both networks from the dict returned by get_config.
+
+        The two network entries are popped from config. Pass a copy to retain
+        the original dictionary. Keras restores fitted weights separately.
+        """
         encoder = tf.keras.utils.deserialize_keras_object(config.pop('encoder'))
         decoder = tf.keras.utils.deserialize_keras_object(config.pop('decoder'))
         return cls(encoder=encoder, decoder=decoder)
 
     def reparameterize(self, mean, log_var):
-        """Draw one latent vector per row using elementwise Gaussian noise."""
+        """Sample a diagonal Gaussian using the reparameterization trick.
+
+        Parameters
+        ----------
+        mean, log_var : tf.Tensor
+            Matching (batch, latent_dim) posterior means and log variances.
+
+        Returns
+        -------
+        tf.Tensor
+            A draw of the same shape, mean + exp(log_var / 2) * epsilon,
+            with independent standard normal noise for every entry.
+        """
         epsilon = tf.random.normal(shape=tf.shape(mean))
         return mean + tf.exp(0.5 * log_var) * epsilon
 
     def call(self, inputs):
-        """Reconstruct a batch. Prediction also samples the latent variable."""
+        """Reconstruct a batch of M SNP dosages per individual.
+
+        Parameters
+        ----------
+        inputs : tf.Tensor
+            Dosages of shape (batch, M), in the training feature order.
+
+        Returns
+        -------
+        tf.Tensor
+            Linear decoder predictions of shape (batch, M). Sampling also
+            occurs during inference, so repeated predictions may differ.
+        """
         z_mean, z_log_var = tf.split(self.encoder(inputs), num_or_size_splits=2, axis=1)
         z = self.reparameterize(z_mean, z_log_var)
         reconstructed = self.decoder(z)
@@ -98,6 +142,20 @@ def vae_loss(encoder):
     """
 
     def loss(x, x_reconstructed):
+        """Return scalar reconstruction MSE plus mean Gaussian KL divergence.
+
+        Parameters
+        ----------
+        x, x_reconstructed : tf.Tensor
+            Original and predicted dosages of shape (batch, M).
+
+        Returns
+        -------
+        tf.Tensor
+            Mean squared error across all dosage entries plus the mean KL
+            term across all latent entries. The encoder is evaluated again
+            on x to obtain the Gaussian parameters for the KL term.
+        """
         z_mean, z_log_var = tf.split(encoder(x), num_or_size_splits=2, axis=1)
         reconstruction_loss = tf.reduce_mean(
             tf.square(tf.cast(x, x_reconstructed.dtype) - x_reconstructed)
@@ -153,7 +211,12 @@ def create_vae_model(input_dim, num_hidden_layers_encoder, num_hidden_layers_dec
     return vae
 
 def save_model(model, snp_data_loc, directory, override=False):
-    """Save a Keras fit as <directory>/<RAW stem>.keras, refusing collisions by default."""
+    """Save the VAE as <directory>/<RAW stem>.keras.
+
+    The caller selects the case-only or pooled checkpoint directory.
+    An existing file raises FileExistsError unless override is true.
+    The RAW path supplies the basename only. Returns None.
+    """
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     os.makedirs(directory, exist_ok=True)
     filepath = os.path.join(directory, filename)
@@ -163,7 +226,12 @@ def save_model(model, snp_data_loc, directory, override=False):
     model.save(filepath)
 
 def load_model(snp_data_loc, directory_loc):
-    """Return the matching VAE or None if absent. Incompatible checkpoints raise."""
+    """Load the VAE named by the RAW stem under directory_loc.
+
+    Return None for a missing checkpoint. Load an existing network with
+    compile=False for inference. Incompatible files raise a loading error.
+    Check SNP order separately before using the restored parameters.
+    """
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     filepath = os.path.join(directory_loc, filename)
     if os.path.exists(filepath):

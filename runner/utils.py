@@ -163,7 +163,12 @@ def load_real_genotype_data_case_control(snp_data_loc):
 
 
 def save_summary(snp_data_loc, vae, hopt=None):
-    """Write separate encoder and decoder text summaries under model_outputs/<hopt>."""
+    """Write the encoder and decoder summaries of a fitted VAE.
+
+    The RAW basename determines the two <stem>_*_model_summary.txt files
+    in model_outputs/<hopt>. The helper redirects process-wide stdout
+    while printing each network and returns None.
+    """
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -251,7 +256,11 @@ def extract_encoder_weights(vae):
 
 
 def save_plots(history, snp_data_loc, hopt=None):
-    """Write a PNG of the Keras training history under model_outputs/<hopt>."""
+    """Plot the epoch series from a Keras History object.
+
+    Save model_outputs/<hopt>/<RAW stem>_loss_and_epoch.png, then display
+    the figure using the current Matplotlib backend. Returns None.
+    """
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -400,7 +409,11 @@ def compute_rmse(y_true, y_pred):
     return np.sqrt(mean_squared_error(y_true, y_pred))
 
 def save_model(model, snp_data_loc, override=False):
-    """Write a Keras model under model/ using the RAW stem. Existing fits require override."""
+    """Save a Keras model as model/<RAW stem>.keras in the working directory.
+
+    Return None on success. Raise FileExistsError on a name collision
+    unless override is true. No input genotype records are read.
+    """
     directory = f"{os.getcwd()}/model"
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     os.makedirs(directory, exist_ok=True)
@@ -412,7 +425,11 @@ def save_model(model, snp_data_loc, override=False):
 
 
 def load_model(snp_data_loc):
-    """Load a trusted Keras fit from model/ without safe mode, or return None if absent."""
+    """Return a Keras network from model/<RAW stem>.keras or None if absent.
+
+    Use trusted checkpoints only. Deserialization disables safe mode and
+    propagates loading errors. The RAW path supplies only the name.
+    """
 
     directory = f"{os.getcwd()}/model"
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
@@ -423,7 +440,6 @@ def load_model(snp_data_loc):
         return None
 
 def cross_validate_vae(snp_data, best_model, n_splits=5, random_state=11):
-    # Initialize lists to store metrics for all folds
     """Summarize reconstruction over shuffled partitions of one fitted VAE.
 
     Parameters
@@ -545,7 +561,12 @@ def cross_validate_classifier(X, y, model, n_splits=5, random_state=11):
 
 
 def save_mse_values(snp_data_loc, mse_test, mse_whole, hopt=None, mse_train=None):
-    """Write test, whole and optional training MSE to model_outputs/<hopt>."""
+    """Write scalar test, whole-panel and optional training MSE values.
+
+    The RAW stem determines model_outputs/<hopt>/<stem>_mse_results.txt.
+    The fold summary uses this same filename. Preserve the console log
+    to retain the original split metrics.
+    """
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -568,7 +589,11 @@ def save_mse_values(snp_data_loc, mse_test, mse_whole, hopt=None, mse_train=None
 
 
 def save_mse_values_cv(snp_data_loc, mse_test, hopt=None):
-    """Write the fold mean to the same MSE path, replacing the initial split report."""
+    """Write the mean fold MSE supplied as mse_test.
+
+    This replaces model_outputs/<hopt>/<RAW stem>_mse_results.txt with a
+    single value. It performs no fitting or averaging itself.
+    """
     output_folder = "model_outputs"
     if hopt:
         output_folder = output_folder + "/" + hopt
@@ -585,7 +610,11 @@ def save_mse_values_cv(snp_data_loc, mse_test, hopt=None):
 
 
 def save_r2_scores(snp_data_loc, r2test, r2whole, hopt=None, r2train=None):
-    """Write test, whole and optional training reconstruction scores to model_outputs/<hopt>."""
+    """Record the supplied test, whole-panel and optional training R² values.
+
+    Write model_outputs/<hopt>/<RAW stem>_r2_results.txt. Repeated calls
+    with the same stem and subdirectory replace the previous report.
+    """
     output_folder = "model_outputs"
 
     if hopt:
@@ -608,7 +637,11 @@ def save_r2_scores(snp_data_loc, r2test, r2whole, hopt=None, r2train=None):
 
 
 def save_r2_scores_cv(snp_data_loc, r2test, hopt=None):
-    """Write the mean fold reconstruction score under model_outputs/cv/<hopt>."""
+    """Write the supplied mean fold R² under model_outputs/cv/<hopt>.
+
+    The <RAW stem>_r2_results.txt file is separate from the original split
+    report. The caller computes the fold average.
+    """
     output_folder = "model_outputs/cv"
 
     if hopt:

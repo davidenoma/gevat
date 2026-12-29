@@ -55,10 +55,16 @@ for device in physical_devices:
 # ============================================================================
 
 class NanStopper(tf.keras.callbacks.Callback):
-    """
-    Custom callback to stop training immediately if NaN values are detected.
+    """Request early termination on Python float NaNs in the Keras epoch logs.
+
+    The callback sets the stop flag at epoch end. It does not restore weights.
     """
     def on_epoch_end(self, epoch, logs=None):
+        """Stop training if a numeric epoch metric is NaN.
+
+        Keras supplies a zero-based epoch index and an optional logs dict.
+        The callback prints the offending logs and sets model.stop_training.
+        """
         if logs is None:
             logs = {}
 
@@ -76,18 +82,27 @@ class NanStopper(tf.keras.callbacks.Callback):
 
 @keras.saving.register_keras_serializable(package="Custom", name="JointVAEClassifier")
 class JointVAEClassifier(tf.keras.Model):
-    """
-    Joint VAE and Classifier model that shares representations.
-    Single model that performs both reconstruction and classification.
+    """Share a sampled latent vector across two prediction heads.
+
+    The encoder estimates a diagonal Gaussian per individual. The decoder
+    reconstructs standardized SNPs and the classifier estimates case
+    probability. JointTrainer combines their losses during fitting.
     """
     def __init__(self, encoder, decoder, classifier_head, alpha=1.0, beta=1.0, **kwargs):
-        """
-        Args:
-            encoder: Shared encoder network
-            decoder: Decoder for reconstruction
-            classifier_head: Classification head attached to latent space
-            alpha: Weight for reconstruction loss
-            beta: Weight for KL divergence
+        """Attach the three Keras networks and record objective settings.
+
+        Parameters
+        ----------
+        encoder : tf.keras.Model
+            Maps M standardized genotypes to 2d Gaussian parameters.
+        decoder : tf.keras.Model
+            Maps d latent coordinates to M linear predictions.
+        classifier_head : tf.keras.Model
+            Maps the same d coordinates to one sigmoid probability.
+        alpha, beta : float
+            Reconstruction and KL coefficients retained for serialization.
+        **kwargs
+            Additional Keras model options.
         """
         super(JointVAEClassifier, self).__init__(**kwargs)
         self.encoder = encoder
@@ -97,27 +112,62 @@ class JointVAEClassifier(tf.keras.Model):
         self.beta = beta
 
     def reparameterize(self, mean, log_var):
+        """Sample a diagonal Gaussian using the reparameterization trick.
+
+        Parameters
+        ----------
+        mean, log_var : tf.Tensor
+            Matching (batch, latent_dim) posterior means and log variances.
+
+        Returns
+        -------
+        tf.Tensor
+            A draw of the same shape, mean + exp(log_var / 2) * epsilon,
+            with independent standard normal noise for every entry.
+        """
         epsilon = tf.random.normal(shape=tf.shape(mean))
         return mean + tf.exp(0.5 * log_var) * epsilon
 
     def encode(self, x, training=False):
-        """Encode input and return mean and log variance."""
+        """Return the posterior mean and log variance for a (B, M) batch.
+
+        Each tensor has shape (B, d). The training flag controls dropout and
+        batch normalization in the encoder.
+        """
         encoder_output = self.encoder(x, training=training)
         z_mean, z_log_var = tf.split(encoder_output, num_or_size_splits=2, axis=1)
         return z_mean, z_log_var
 
     def decode(self, z, training=False):
-        """Decode latent representation."""
+        """Map (B, d) latent draws to (B, M) standardized dosage predictions.
+
+        The training flag controls decoder dropout and batch normalization.
+        """
         return self.decoder(z, training=training)
 
     def classify(self, z, training=False):
-        """Classify from latent representation."""
+        """Map (B, d) latent draws to (B, 1) sigmoid case probabilities.
+
+        The training flag controls dropout and batch normalization.
+        """
         return self.classifier_head(z, training=training)
 
     def call(self, inputs, training=False):
-        """
-        Forward pass through the model.
-        Returns: (reconstructed, y_pred, z_mean, z_log_var)
+        """Use the same latent draw for reconstruction and classification.
+
+        Parameters
+        ----------
+        inputs : tf.Tensor
+            Standardized genotype matrix of shape (B, M).
+        training : bool
+            Enables training behavior in all three networks. Gaussian
+            sampling occurs in both training and evaluation.
+
+        Returns
+        -------
+        tuple of tf.Tensor
+            Reconstructed dosages (B, M), case probabilities (B, 1),
+            posterior means (B, d) and log variances (B, d), in order.
         """
         # Encode
         z_mean, z_log_var = self.encode(inputs, training=training)
@@ -134,6 +184,10 @@ class JointVAEClassifier(tf.keras.Model):
         return reconstructed, y_pred, z_mean, z_log_var
 
     def get_config(self):
+        """Return a dict describing the three networks and alpha and beta.
+
+        The classification weight gamma belongs to the trainer wrapper.
+        """
         config = super(JointVAEClassifier, self).get_config()
         config.update({
             'encoder': keras.saving.serialize_keras_object(self.encoder),
@@ -146,6 +200,12 @@ class JointVAEClassifier(tf.keras.Model):
 
     @classmethod
     def from_config(cls, config):
+        """Rebuild the joint network from a serialized Keras config dict.
+
+        Consumes the three network entries and the two loss coefficients.
+        Missing alpha or beta values default to 1.0. Keras loads weights
+        separately from the network configuration.
+        """
         encoder = keras.saving.deserialize_keras_object(config.pop('encoder'))
         decoder = keras.saving.deserialize_keras_object(config.pop('decoder'))
         classifier_head = keras.saving.deserialize_keras_object(config.pop('classifier_head'))
@@ -159,7 +219,33 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
                                 num_hidden_layers_decoder, encoding_dimensions,
                                 decoding_dimensions, classifier_hidden_dims,
                                 activation, learning_rate, alpha=1.0, beta=1.0, gamma=1.0):
-    """Create a joint VAE + Classifier model with improved numerical stability."""
+    """Build a joint reconstruction and case prediction model.
+
+    Parameters
+    ----------
+    input_dim, latent_dim : int
+        Number of SNPs M and latent coordinates d.
+    num_hidden_layers_encoder, num_hidden_layers_decoder : int
+        Number of dense hidden blocks on each side of the latent code.
+    encoding_dimensions, decoding_dimensions : int
+        Units per encoder and decoder hidden layer, respectively.
+    classifier_hidden_dims : sequence of int
+        Widths of successive hidden layers in the prediction head.
+    activation : str
+        Keras activation for hidden layers.
+    learning_rate : float
+        Adam step size.
+    alpha, beta, gamma : float
+        Weights on reconstruction MSE, Gaussian KL divergence and
+        binary cross-entropy. Training ramps the KL weight up to beta.
+
+    Returns
+    -------
+    JointTrainer
+        Compiled Keras wrapper. Pass standardized (N, M) genotypes and
+        N binary labels to fit. Its joint_model attribute exposes the
+        encoder, linear decoder and sigmoid classifier.
+    """
 
     # Shared encoder with BatchNormalization
     encoder_input = tf.keras.layers.Input(shape=(input_dim,))
@@ -212,7 +298,17 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
 
     # Custom training step with KL annealing
     class JointTrainer(tf.keras.Model):
+        """Fit a shared latent representation with three weighted losses.
+
+        The wrapper maintains a batch counter for KL warmup. Each training
+        step updates the underlying network once. Evaluation uses full beta.
+        """
         def __init__(self, joint_model, alpha, beta, gamma):
+            """Attach the JointVAEClassifier and initialize its batch counter.
+
+            The scalar weights alpha, beta and gamma apply to MSE, KL and
+            classification loss, respectively.
+            """
             super().__init__()
             self.joint_model = joint_model
             self.alpha = alpha
@@ -222,14 +318,41 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
             self._kl_warmup_steps = 1000  # Warmup steps for KL annealing
 
         def call(self, inputs):
+            """Forward (B, M) genotypes to the joint model with its default mode.
+
+            Return the reconstruction, case probabilities and both posterior
+            parameter tensors in JointVAEClassifier.call order.
+            """
             return self.joint_model(inputs)
 
         def _get_kl_weight(self):
-            """Compute KL weight with linear warmup."""
+            """Return beta times the fraction of the first 1,000 batches completed.
+
+            The scalar tensor reaches beta at step 1,000 and remains there.
+            """
             progress = tf.cast(self._train_counter, tf.float32) / tf.cast(self._kl_warmup_steps, tf.float32)
             return tf.minimum(progress, 1.0) * self.beta
 
         def train_step(self, data):
+            """Update the joint network on one labeled minibatch.
+
+            Parameters
+            ----------
+            data : tuple of tf.Tensor
+                Standardized dosages (B, M) and binary labels reshaped to (B, 1).
+
+            Returns
+            -------
+            dict
+                Scalar tensors for total loss, MSE, KL, binary cross-entropy
+                and accuracy at a probability threshold strictly above 0.5.
+
+            Notes
+            -----
+            The counter advances before weighting KL. Posterior parameters
+            are clipped to [-10, 10] for the KL calculation after sampling.
+            KL is capped at 100 and gradients are clipped to global norm 1.
+            """
             x, y = data
             self._train_counter.assign_add(1)
             kl_weight = self._get_kl_weight()
@@ -290,6 +413,20 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
             }
 
         def test_step(self, data):
+            """Evaluate a labeled minibatch without updating weights or the counter.
+
+            Parameters
+            ----------
+            data : tuple of tf.Tensor
+                Standardized genotypes (B, M) and B binary labels.
+
+            Returns
+            -------
+            dict
+                Batch metrics with the same keys as train_step. Evaluation uses
+                full beta even during warmup. Only log variance is clipped before
+                the KL calculation. The latent draw remains stochastic.
+            """
             x, y = data
             reconstructed, y_pred, z_mean, z_log_var = self.joint_model(x, training=False)
 
@@ -327,7 +464,11 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
             }
 
         def get_config(self):
-            """Return config for serialization."""
+            """Return the Keras base config and the three scalar loss weights.
+
+            The nested joint_model and current warmup step are absent from
+            this dictionary, so it cannot restore a trained wrapper alone.
+            """
             config = super().get_config()
             config.update({
                 'alpha': self.alpha,
@@ -339,6 +480,11 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
         @classmethod
         def from_config(cls, config):
             # Note: joint_model must be passed separately when reconstructing
+            """Construct a trainer from a dictionary of constructor arguments.
+
+            Supply joint_model, alpha, beta and gamma. Missing or unsupported
+            keys raise TypeError. The warmup counter starts at zero.
+            """
             return cls(**config)
 
     trainer = JointTrainer(joint_model, alpha, beta, gamma)
@@ -356,7 +502,11 @@ def create_joint_vae_classifier(input_dim, latent_dim, num_hidden_layers_encoder
 # ============================================================================
 
 def save_learning_curves(history, output_path, model_type):
-    """Save total loss learning curve for the model at 600 dpi."""
+    """Plot the total loss series in a Keras History object.
+
+    Use model_type as the title label and output_path as the image filename.
+    The 600 dpi plot includes validation loss when present. Returns None.
+    """
     fig, ax = plt.subplots(figsize=(8, 6))
 
     ax.plot(history.history['loss'], label='Training', linewidth=2)
@@ -375,7 +525,11 @@ def save_learning_curves(history, output_path, model_type):
 
 
 def save_model_parameters(params, output_path, model_type):
-    """Save model parameters to a text file."""
+    """Write the parameter dict as labeled text and as JSON.
+
+    Supply a .txt path string so the JSON file gets a distinct .json name.
+    The text header uses model_type. NumPy arrays become lists for JSON.
+    """
     with open(output_path, 'w') as f:
         f.write(f"{'=' * 60}\n")
         f.write(f"{model_type} - Model Parameters\n")
@@ -402,7 +556,12 @@ def save_model_parameters(params, output_path, model_type):
 
 
 def plot_model_architecture(model, output_path, model_type):
-    """Plot and save model architecture if available."""
+    """Render the joint network to output_path with layer names and shapes.
+
+    Accept a Keras model or a wrapper exposing joint_model. Return True on
+    success or print the plotting error and return False. The model_type
+    argument is retained for compatibility.
+    """
     try:
         # Try to use keras plot_model
         from tensorflow.keras.utils import plot_model
@@ -432,9 +591,27 @@ def plot_model_architecture(model, output_path, model_type):
 
 
 def evaluate_model_comprehensive(trainer, X_test, y_test, model_type):
-    """
-    Comprehensive model evaluation with all metrics.
-    Returns detailed metrics dictionary.
+    """Measure binary prediction performance on one evaluation set.
+
+    Parameters
+    ----------
+    trainer : JointTrainer
+        Fitted wrapper exposing the joint_model network.
+    X_test, y_test : ndarray
+        Standardized (N, M) dosages and N binary labels. Include both
+        classes for ROC AUC. Inference draws a fresh latent sample.
+    model_type : str
+        Compatibility label. The network comes from trainer.
+
+    Returns
+    -------
+    metrics : dict
+        Probability-based ROC AUC and average precision (auc_prc),
+        classification metrics at probability > 0.5 and class counts.
+    probabilities : ndarray
+        Case probabilities in input order, shape (N,).
+    latent_means : ndarray
+        Encoder means of shape (N, d) for the prediction archive.
     """
     # Use joint_model for predictions
     _, y_pred_proba, z_mean, _ = trainer.joint_model(X_test, training=False)
@@ -468,7 +645,24 @@ def evaluate_model_comprehensive(trainer, X_test, y_test, model_type):
 
 
 def evaluate_model(trainer, X_test, y_test, model_type):
-    """Evaluate the model and return metrics."""
+    """Compute the validation scores used by the Hyperopt objective.
+
+    Parameters
+    ----------
+    trainer : JointTrainer
+        Fitted wrapper exposing the joint_model network.
+    X_test, y_test : ndarray
+        Standardized (N, M) dosages and N binary labels. Include both
+        classes for ROC AUC. Inference draws a fresh latent sample.
+    model_type : str
+        Compatibility label. The network comes from trainer.
+
+    Returns
+    -------
+    dict
+        Accuracy, balanced accuracy and F1 use probability > 0.5.
+        ROC AUC and average precision use the continuous scores.
+    """
     # Use joint_model for predictions
     _, y_pred_proba, _, _ = trainer.joint_model(X_test, training=False)
 
@@ -492,21 +686,35 @@ def evaluate_model(trainer, X_test, y_test, model_type):
 # ============================================================================
 
 def run_cross_validation(X, y, model_type, input_dim, params, n_folds=5, epochs=50, batch_size=32):
-    """
-    Run k-fold cross-validation and return aggregated metrics.
+    """Refit the joint network on stratified folds of the development set.
 
-    Args:
-        X: Feature matrix
-        y: Labels
-        model_type: 'joint' (kept for compatibility)
-        input_dim: Input dimension
-        params: Dictionary of model hyperparameters
-        n_folds: Number of CV folds
-        epochs: Training epochs per fold
-        batch_size: Batch size
+    Parameters
+    ----------
+    X, y : ndarray
+        (N, M) feature matrix and N binary labels. Each class should have
+        at least n_folds examples.
+    model_type : str
+        Label used in progress messages.
+    input_dim : int
+        Number M of genotype columns.
+    params : dict
+        Shared model settings, optionally selected before cross-validation.
+    n_folds, epochs, batch_size : int
+        Fold count, maximum training epochs per fold and minibatch size.
 
-    Returns:
-        Dictionary with mean and std of metrics across folds
+    Returns
+    -------
+    cv_results : dict
+        Per-fold histories and scores, unweighted means and population
+        standard deviations across folds (ddof=0).
+    fold_predictions : list of dict
+        Zero-based fold numbers with validation labels and probabilities.
+
+    Notes
+    -----
+    Each fold fits its scaler on its training rows. The validation rows
+    guide early stopping and are also scored. The independent test set
+    is held out by main before tuning and cross-validation.
     """
     skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
 
@@ -610,12 +818,28 @@ def run_cross_validation(X, y, model_type, input_dim, params, n_folds=5, epochs=
 
 def run_hyperparameter_optimization(X_train, y_train, X_val, y_val, model_type, input_dim,
                                      max_evals=20, epochs=50, batch_size=32):
-    """
-    Run hyperparameter optimization using Hyperopt.
+    """Select joint model settings by validation ROC AUC.
 
-    Returns:
-        best_params: Best hyperparameters found
-        trials: Hyperopt trials object
+    Parameters
+    ----------
+    X_train, X_val : ndarray
+        Training and validation matrices with the same M features.
+    y_train, y_val : ndarray
+        Corresponding binary label vectors. Validation needs both classes.
+    model_type : str
+        Label for the search log.
+    input_dim : int
+        Feature count M.
+    max_evals, epochs, batch_size : int
+        Trial budget, maximum epochs per trial and minibatch size.
+
+    Returns
+    -------
+    best_params : dict
+        Decoded choices from Hyperopt's TPE search.
+    trials : hyperopt.Trials
+        Trial history. Check for successful negative-AUC evaluations
+        before interpreting a selected configuration.
     """
     print(f"\n{'=' * 60}")
     print(f"Running Hyperparameter Optimization for {model_type.upper()}")
@@ -635,9 +859,11 @@ def run_hyperparameter_optimization(X_train, y_train, X_val, y_val, model_type, 
     }
 
     def objective(params):
-        """
-        Objective function for hyperparameter optimization.
-        Includes retry logic and proper GPU memory cleanup to handle XLA compilation failures.
+        """Return a Hyperopt result for one decoded parameter dictionary.
+
+        Early stopping tracks validation loss. The search minimizes negative
+        validation ROC AUC. XLA or dimension-order errors allow one retry.
+        On failure the result has loss 1.0 and STATUS_OK with no metrics.
         """
         max_retries = 2
 
@@ -741,7 +967,12 @@ def run_hyperparameter_optimization(X_train, y_train, X_val, y_val, model_type, 
 
 
 def save_cv_results(cv_results, output_path, model_type, params=None):
-    """Save cross-validation results to file."""
+    """Write a text summary of the dictionary from run_cross_validation.
+
+    The output_path file includes the model_type label, optional parameter
+    mapping, fold means, standard deviations and individual fold metrics.
+    Predictions and training histories are excluded from this report.
+    """
     with open(output_path, 'w') as f:
         f.write(f"{'=' * 60}\n")
         f.write(f"{model_type} - Cross-Validation Results\n")
@@ -784,7 +1015,11 @@ def save_cv_results(cv_results, output_path, model_type, params=None):
 
 
 def save_independent_test_results(metrics, output_path, model_type, params=None):
-    """Save only AUC and accuracy values to a simple text file for consistency."""
+    """Write held-out accuracy and ROC AUC to output_path under model_type.
+
+    The metrics dict accepts accuracy or acc and auc_roc or auc. Missing
+    values appear as None. The optional params argument is unused.
+    """
     # Prefer AUC-ROC if available, fallback to 'auc' (do NOT use 'auprc')
     auc_val = None
     for key in ('auc_roc', 'auc'):
@@ -811,7 +1046,11 @@ def save_independent_test_results(metrics, output_path, model_type, params=None)
 
 
 def save_hyperparameters(params, output_path, model_type):
-    """Save best hyperparameters to file."""
+    """Save the selected parameter dict under the model_type heading.
+
+    Supply a .txt path string. The companion .json file contains the same
+    mapping, so its values must be JSON serializable.
+    """
     with open(output_path, 'w') as f:
         f.write(f"{'=' * 60}\n")
         f.write(f"{model_type} - Best Hyperparameters\n")
@@ -829,7 +1068,11 @@ def save_hyperparameters(params, output_path, model_type):
 
 
 def print_comprehensive_metrics(metrics, model_type, output_file=None):
-    """Print and optionally save comprehensive metrics (compact)."""
+    """Print the metrics mapping with the supplied model_type label.
+
+    Missing score fields display as zero. If output_file is supplied, write
+    the same lines there and report any file error on the console.
+    """
     lines = [
         f"\n{'=' * 60}",
         f"{model_type} - Comprehensive Evaluation Metrics",
@@ -858,6 +1101,19 @@ def print_comprehensive_metrics(metrics, model_type, output_file=None):
 
 
 def main():
+    """Run the binary prediction experiment using command-line arguments.
+
+    Read a PLINK additive RAW with six metadata columns and M dosages.
+    Supply only phenotype codes 1 and 2. Split off the stratified test
+    set (default 20%, seed 42) before optional tuning and validation.
+
+    Outputs
+    -------
+    The output directory receives the joint model, parameters and plots.
+    The independent_test folder includes test scores and an NPZ containing
+    individual labels, probabilities and latent means. Keep this file
+    private. Optional runs write additional reports to cv and hyperopt.
+    """
     parser = argparse.ArgumentParser(description='Joint VAE + Classifier')
     parser.add_argument('snp_data_loc', type=str, help='Path to SNP data file (.raw)')
     parser.add_argument('--model_type', type=str, default='joint',

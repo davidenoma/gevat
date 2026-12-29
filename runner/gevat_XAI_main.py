@@ -96,7 +96,11 @@ sampled_shap_values_sum = np.zeros(len(feature_names))
 
 
 def save_model(model: tf.keras.Model, snp_data_loc: str, override: bool = False):
-    """Save model_AE/<RAW stem>.keras or raise FileExistsError unless override is set."""
+    """Save a fitted Keras AE to model_AE/<RAW stem>.keras and return None.
+
+    The filename depends only on snp_data_loc's basename. Reusing it for
+    another population raises FileExistsError unless override is true.
+    """
     directory = os.path.join(os.getcwd(), 'model_AE')
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     os.makedirs(directory, exist_ok=True)
@@ -110,7 +114,11 @@ def save_model(model: tf.keras.Model, snp_data_loc: str, override: bool = False)
 
 
 def load_model(snp_data_loc):
-    """Return the saved AE for this RAW stem, or None if absent."""
+    """Return the Keras AE under model_AE/<RAW stem>.keras or None if absent.
+
+    Deserialization errors propagate. An existing checkpoint skips fitting
+    but the script still draws a batch and recomputes SHAP scores.
+    """
     directory = os.path.join(os.getcwd(), 'model_AE')
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     filepath = os.path.join(directory, filename)
@@ -123,22 +131,58 @@ def load_model(snp_data_loc):
 
 @tf.keras.utils.register_keras_serializable(package="Custom", name="Autoencoder")
 class Autoencoder(tf.keras.Model):
-    """Reconstruct each B by M batch through deterministic encoder and decoder networks."""
+    """Encode M dosages into d features and reconstruct them in SNP order.
+
+    The full network minimizes reconstruction MSE. SHAP explains the
+    encoder outputs, so it operates on a different target from the loss.
+    """
     def __init__(self, encoder, decoder, **kwargs):
+        """Connect two Keras models with a common latent width d.
+
+        Parameters
+        ----------
+        encoder : tf.keras.Model
+            Maps M genotype features to d deterministic activations per row.
+            DeepExplainer uses this network as its prediction target.
+        decoder : tf.keras.Model
+            Maps those d activations to M real-valued dosage predictions.
+        **kwargs
+            Options forwarded to the Keras base model.
+        """
         super(Autoencoder, self).__init__(**kwargs)
         self.encoder = encoder
         self.decoder = decoder
 
     def call(self, inputs):
+        """Reconstruct dosages in the original SNP order.
+
+        Parameters
+        ----------
+        inputs : tf.Tensor
+            Additive genotype matrix of shape (batch, M).
+
+        Returns
+        -------
+        tf.Tensor
+            Linear decoder output of shape (batch, M). For the intermediate
+            representation call get_latent_space instead.
+        """
         latent_space = self.encoder(inputs)
         reconstructed = self.decoder(latent_space)
         return reconstructed
 
     def get_latent_space(self, inputs):
-        """Return B by d encoder activations for B rows of M genotype features."""
+        """Return (B, d) encoder activations for a (B, M) genotype tensor.
+
+        The feature order must match training. This path bypasses the decoder.
+        """
         return self.encoder(inputs)
 
     def get_config(self):
+        """Return a Keras configuration dict with serialized encoder and decoder.
+
+        Keras stores the learned parameter arrays separately in the checkpoint.
+        """
         config = super(Autoencoder, self).get_config()
         config.update({
             'encoder': tf.keras.utils.serialize_keras_object(self.encoder),
@@ -148,6 +192,11 @@ class Autoencoder(tf.keras.Model):
 
     @classmethod
     def from_config(cls, config):
+        """Rebuild both networks from the dict returned by get_config.
+
+        The two network entries are popped from config. Pass a copy to retain
+        the original dictionary. Keras restores fitted weights separately.
+        """
         encoder = tf.keras.utils.deserialize_keras_object(config.pop('encoder'))
         decoder = tf.keras.utils.deserialize_keras_object(config.pop('decoder'))
         return cls(encoder=encoder, decoder=decoder)

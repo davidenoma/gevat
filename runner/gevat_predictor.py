@@ -59,22 +59,69 @@ hopt = "gevat_classifier"
 # Define the VAE class
 @keras.saving.register_keras_serializable(package="Custom", name="VAE")
 class VAE(tf.keras.Model):
+    """Reconstruct genotype batches while learning features for classification.
+
+    The encoder returns concatenated means and log variances. The decoder
+    uses a random draw during reconstruction. The classifiers use only the
+    first half of the encoder output, standardized with training statistics.
+    """
     def __init__(self, encoder, decoder, **kwargs):
+        """Connect a Gaussian encoder and a dosage decoder.
+
+        Parameters
+        ----------
+        encoder : tf.keras.Model
+            Maps M SNP dosages to d means followed by d log variances.
+        decoder : tf.keras.Model
+            Maps a sampled d-vector back to the same M SNPs in input order.
+        **kwargs
+            Base Keras model options such as name and dtype.
+        """
         super(VAE, self).__init__(**kwargs)
         self.encoder = encoder
         self.decoder = decoder
 
     def reparameterize(self, mean, log_var):
+        """Sample a diagonal Gaussian using the reparameterization trick.
+
+        Parameters
+        ----------
+        mean, log_var : tf.Tensor
+            Matching (batch, latent_dim) posterior means and log variances.
+
+        Returns
+        -------
+        tf.Tensor
+            A draw of the same shape, mean + exp(log_var / 2) * epsilon,
+            with independent standard normal noise for every entry.
+        """
         epsilon = tf.random.normal(shape=tf.shape(mean))
         return mean + tf.exp(0.5 * log_var) * epsilon
 
     def call(self, inputs):
+        """Reconstruct a batch of M SNP dosages per individual.
+
+        Parameters
+        ----------
+        inputs : tf.Tensor
+            Dosages of shape (batch, M), in the training feature order.
+
+        Returns
+        -------
+        tf.Tensor
+            Linear decoder predictions of shape (batch, M). Sampling also
+            occurs during inference, so repeated predictions may differ.
+        """
         z_mean, z_log_var = tf.split(self.encoder(inputs), num_or_size_splits=2, axis=1)
         z = self.reparameterize(z_mean, z_log_var)
         reconstructed = self.decoder(z)
         return reconstructed
 
     def get_config(self):
+        """Return a Keras configuration dict with serialized encoder and decoder.
+
+        Keras stores the learned parameter arrays separately in the checkpoint.
+        """
         config = super(VAE, self).get_config()
         config.update({
             'encoder': keras.saving.serialize_keras_object(self.encoder),
@@ -84,6 +131,11 @@ class VAE(tf.keras.Model):
 
     @classmethod
     def from_config(cls, config):
+        """Rebuild both networks from the dict returned by get_config.
+
+        The two network entries are popped from config. Pass a copy to retain
+        the original dictionary. Keras restores fitted weights separately.
+        """
         encoder = keras.saving.deserialize_keras_object(config.pop('encoder'))
         decoder = keras.saving.deserialize_keras_object(config.pop('decoder'))
         return cls(encoder=encoder, decoder=decoder)
@@ -91,9 +143,36 @@ class VAE(tf.keras.Model):
 
 @keras.saving.register_keras_serializable(package="Custom", name="vae_loss")
 def vae_loss(encoder):
-    """Combine mean dosage reconstruction error (MSE) and mean latent KL."""
+    """Build the reconstruction and Gaussian prior loss for Keras.
+
+    Parameters
+    ----------
+    encoder : tf.keras.Model
+        Network taking a B by M genotype matrix to B by 2d latent parameters.
+
+    Returns
+    -------
+    callable
+        Function of input and reconstruction matrices of equal shape. Its
+        scalar result is mean squared dosage error plus mean KL divergence
+        to a standard normal prior. Each term uses its own elementwise mean.
+    """
     @keras.saving.register_keras_serializable(name="loss")
     def loss(x, x_reconstructed):
+        """Return scalar reconstruction MSE plus mean Gaussian KL divergence.
+
+        Parameters
+        ----------
+        x, x_reconstructed : tf.Tensor
+            Original and predicted dosages of shape (batch, M).
+
+        Returns
+        -------
+        tf.Tensor
+            Mean squared error across all dosage entries plus the mean KL
+            term across all latent entries. The encoder is evaluated again
+            on x to obtain the Gaussian parameters for the KL term.
+        """
         z_mean, z_log_var = tf.split(encoder(x), num_or_size_splits=2, axis=1)
         reconstruction_loss = tf.reduce_mean(
             tf.square(tf.cast(x, x_reconstructed.dtype) - x_reconstructed)
@@ -104,7 +183,21 @@ def vae_loss(encoder):
     return loss
 # Custom EarlyStopping callback to prevent loss from going below zero
 class CustomEarlyStopping(tf.keras.callbacks.Callback):
+    """Stop a VAE trial after an epoch with negative training or validation loss.
+
+    This callback checks the sign of the reported loss. The separate Keras
+    EarlyStopping callback handles patience and restoration of weights.
+    """
     def on_epoch_end(self, epoch, logs=None):
+        """Set model.stop_training when a reported loss falls below zero.
+
+        Parameters
+        ----------
+        epoch : int
+            Zero-based epoch index used in the diagnostic message.
+        logs : dict
+            Keras metrics mapping. Missing loss or val_loss keys are ignored.
+        """
         train_loss = logs.get('loss')
         val_loss = logs.get('val_loss')
         if train_loss is not None and train_loss < 0:
@@ -118,6 +211,28 @@ class CustomEarlyStopping(tf.keras.callbacks.Callback):
 def create_vae_model(input_dim, num_hidden_layers_encoder, num_hidden_layers_decoder, encoding_dimensions,
                      decoding_dimensions, activation, batch_size, epochs,
                      learning_rate, latent_dim):
+    """Construct and compile one candidate for the VAE search.
+
+    Parameters
+    ----------
+    input_dim, latent_dim : int
+        Number of input variants M and sampled coordinates d.
+    num_hidden_layers_encoder, num_hidden_layers_decoder : int
+        Hidden layer counts, excluding the two output projections.
+    encoding_dimensions, decoding_dimensions : int
+        Units in each hidden layer of the respective network.
+    activation : str
+        Keras activation for encoder layers and decoder hidden layers.
+    batch_size, epochs : int
+        Trial settings consumed by the caller at fit time.
+    learning_rate : float
+        Step size for Adam.
+
+    Returns
+    -------
+    VAE
+        Untrained model with a linear M-unit output in RAW column order.
+    """
     encoder_layers = [input_dim] + [encoding_dimensions] * num_hidden_layers_encoder + [2 * latent_dim]
     encoder = tf.keras.Sequential([
         tf.keras.layers.Input(shape=(input_dim,)),
@@ -156,7 +271,12 @@ def save_model(model: tf.keras.Model, snp_data_loc: str,  override: bool = True)
     model.save(filepath)
 
 def load_model(snp_data_loc):
-    """Load a TensorFlow model if it exists."""
+    """Return the trusted model_cc_com_qt/<RAW stem>.keras fit or None.
+
+    The input path supplies only the filename stem. Deserialization uses
+    safe_mode=False. A load error propagates to the caller, which can
+    start a fresh fit and overwrite the checkpoint.
+    """
     directory = f"{os.getcwd()}/model_cc_com_qt"
     filename = f"{os.path.splitext(os.path.basename(snp_data_loc))[0]}.keras"
     filepath = os.path.join(directory, filename)
@@ -167,6 +287,20 @@ def load_model(snp_data_loc):
 
 # Objective function for VAE
 def objective(params):
+    """Score one VAE trial using the lowest validation loss.
+
+    Parameters
+    ----------
+    params : dict
+        Decoded Hyperopt choices for create_vae_model, including epochs
+        and batch_size. The feature count comes from X_train.
+
+    Returns
+    -------
+    dict
+        Hyperopt loss and status. Keras reserves the last quarter of
+        X_train for validation before shuffling the training rows.
+    """
     model = create_vae_model(input_dim=X_train.shape[1], **params)
     history = model.fit(X_train, X_train, epochs=params['epochs'], batch_size=params['batch_size'],
                         validation_split=0.25,
@@ -261,7 +395,7 @@ z_mean_test, _ = tf.split(encoder.predict(X_test), num_or_size_splits=2, axis=1)
 scaler = StandardScaler().fit(z_mean_train)
 z_mean_train = scaler.transform(z_mean_train)
 z_mean_test = scaler.transform(z_mean_test)
-z_mean_full = scaler.transform(z_mean_full)  # Will be used later in CV
+z_mean_full = scaler.transform(z_mean_full)  # Classifier CV below uses z_mean_train only.
 
 # Class weights calculation
 class_weights = class_weight.compute_class_weight('balanced', classes=np.unique(y_train), y=y_train)
@@ -269,16 +403,82 @@ class_weights_dict = {i: class_weights[i] for i in range(len(class_weights))}
 
 # Define additional classifiers
 def create_logistic_regression_model(C, penalty, class_weight=None):
+    """Build an unfitted liblinear classifier for standardized latent means.
+
+    Parameters
+    ----------
+    C : float
+        Positive inverse regularization strength.
+    penalty : str
+        Regularizer selected from l1 and l2.
+    class_weight : dict, optional
+        Ignored. The constructor uses class_weights_dict from y_train.
+
+    Returns
+    -------
+    LogisticRegression
+        Binary estimator with a 1,000-iteration limit.
+    """
     return LogisticRegression(C=C, penalty=penalty, solver='liblinear', max_iter=1000,class_weight=class_weights_dict)
 
 def create_random_forest_model(n_estimators, max_depth, class_weight=None):
+    """Build a binary random forest for the latent features.
+
+    Parameters
+    ----------
+    n_estimators, max_depth : int
+        Number of trees and maximum depth per tree.
+    class_weight : dict, optional
+        Ignored. The constructor uses class_weights_dict from y_train.
+
+    Returns
+    -------
+    RandomForestClassifier
+        Unfitted estimator with random_state=42.
+    """
     return RandomForestClassifier(n_estimators=n_estimators, max_depth=max_depth, random_state=42,class_weight=class_weights_dict)
 
 def create_xgboost_model(learning_rate, n_estimators, max_depth, class_weight=None):
+    """Build a binary gradient boosting estimator for latent features.
+
+    Parameters
+    ----------
+    learning_rate : float
+        Shrinkage applied at each boosting step.
+    n_estimators, max_depth : int
+        Number of boosting rounds and maximum tree depth.
+    class_weight : dict, optional
+        Ignored. The global class weight mapping is passed through.
+
+    Returns
+    -------
+    XGBClassifier
+        Unfitted estimator. The caller sets scale_pos_weight to the
+        control-to-case count ratio from y_train before fitting.
+    """
     return XGBClassifier(learning_rate=learning_rate, n_estimators=n_estimators, max_depth=max_depth,
                          use_label_encoder=False, eval_metric='logloss',class_weight=class_weights_dict)
 
 def create_tf_classifier_model(input_dim, classifier_hidden_dim, activation, learning_rate, batch_size, epochs):
+    """Compile a binary neural classifier on standardized posterior means.
+
+    Parameters
+    ----------
+    input_dim, classifier_hidden_dim : int
+        Latent width and width of each of the two hidden layers.
+    activation : str
+        Hidden-layer activation.
+    learning_rate : float
+        Adam step size.
+    batch_size, epochs : int
+        Fit settings supplied by the search and used by the caller.
+
+    Returns
+    -------
+    tf.keras.Sequential
+        Maps (batch, input_dim) features to (batch, 1) probabilities.
+        Training minimizes binary cross-entropy.
+    """
     classifier = tf.keras.Sequential([
         tf.keras.layers.InputLayer(input_shape=(input_dim,)),
         tf.keras.layers.Dense(classifier_hidden_dim, activation=activation),
@@ -318,10 +518,26 @@ classifier_space = {
 
 # Objective function for hyperparameter optimization
 def objective_classifier(params, model_type):
-    """
-    Hyperopt objective:  model is trained on 80 % of the *training*
-    data and evaluated on the held-out 20 % validation split.
-    The outer test set (z_mean_test / y_test) is never touched here.
+    """Evaluate a classifier on an inner split of the training features.
+
+    Parameters
+    ----------
+    params : dict
+        Decoded settings from classifier_space for the chosen model.
+    model_type : str
+        tf_classifier, logistic_regression, random_forest or xgboost.
+
+    Returns
+    -------
+    dict
+        Hyperopt loss and status. Keras minimizes the lowest validation
+        cross-entropy on the final 20% of training rows. Other estimators
+        minimize one minus accuracy on a stratified 20% split (seed 77).
+
+    Notes
+    -----
+    The VAE, latent scaling and class weights are fixed before this split.
+    The outer test rows do not participate in this objective.
     """
     if model_type == 'tf_classifier':
         # Keras can rely on its own validation_split argument
@@ -392,6 +608,8 @@ for model_type, space in classifier_space.items():
         phenotype_predictions_test = (phenotype_predictions_test > 0.5).astype(int)
 
     ind_test_accuracy = accuracy_score(y_test, phenotype_predictions_test)
+    # This held-out AUC uses labels thresholded at 0.5. The fold helper
+    # uses continuous scores, so the two AUCs use different inputs.
     ind_test_auc = roc_auc_score(y_test, phenotype_predictions_test)
 
 
